@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.roslog/
+*.bak*
+.vscode/
+# 旧接口遗留在根目录的文件（现在用 inputs/ 与 outputs/）
+/q1_demo_input.jsonl
+/q1_demo_output.jsonl
+/q1_all_seed7
+.test_current.py
