@@ -1,4 +1,4 @@
-
+import json
 import os
 import pathlib
 import math
@@ -136,6 +136,37 @@ def R_to_quat(R):
 
     return [x, y, z, w]
 
+def invert(R,t):
+    Rt = [[0.0]*3 for _ in range(3)]
+    for i in range(3):
+        for j in range(3):
+            Rt[i][j] = R[j][i] 
+    ti = [-v for v in mat_vec(Rt,t)]
+    return Rt,ti
+def pose_dict(R,t):
+    t_new = [round(v,6)+0.0 for v in t]
+    ans = {}
+    xyzw = R_to_quat(R)
+    rpy = R_to_rpy(R)
+    ans['xyz'] = t_new
+    ans['quat_xyzw'] = [round(v,6)+0.0 for v in xyzw]
+    ans['rpy'] = [round(v,6)+0.0 for v in rpy]
+    return ans
+def solve_case(inp,joints,chain):
+    q = inp['joint_state'] or {}
+    R_link,t_link = fk(joints,chain,q)
+    obj = inp['scene_object_in_base_footprint'] or {}
+    R_obj = rpy_to_R(*(obj['rpy'] or [0.0,0.0,0.0])) 
+    t_obj = list(obj.get('xyz') or [0.0,0.0,0.0])
+    R_inv,t_inv = invert(R_link,t_link)
+    R_lo = mat_mul(R_inv,R_obj)
+    t_lo = [t_inv[i] + mat_vec(R_inv,t_obj)[i] for i in range(3)]
+    return {
+        'id': inp.get('id'),
+        'objects_link_in_base_footprint': pose_dict(R_link,t_link),
+        'scene_object_in_objects_link': pose_dict(R_lo,t_lo)
+    }
+
 def main():
     joints = load_joint('/home/yubin0813/bajie-match/src/question2_project/model/bajie_robot.urdf')
     A = [[1,1,1],[1,1,1],[1,1,1]]
@@ -157,22 +188,43 @@ def main():
     # print(mat_vec(rpy_to_R(0, 1.5708, 0), [0,0,1]))             # ≈ [1, 0, -3.67e-6]
     # print(mat_vec(axis_angle_R([0,0,1], math.pi/2), [1,0,0]))   # ≈ [0, 1, 0]
     # print(mat_vec(axis_angle_R([0,0,2], math.pi/2), [1,0,0]))
-    R, t = fk(joints, chain, {})
+    # R, t = fk(joints, chain, {})
 
-    print([round(v, 6) for v in R_to_rpy(R)])
+    # print([round(v, 6) for v in R_to_rpy(R)])
 
-    print([round(v, 6) for v in R_to_quat(R)])
+    # print([round(v, 6) for v in R_to_quat(R)])
 
-    R2 = rpy_to_R(*R_to_rpy(R))
-    print(max(abs(R2[i][j] - R[i][j]) for i in range(3) for j in range(3)))
+    # R2 = rpy_to_R(*R_to_rpy(R))
+    # print(max(abs(R2[i][j] - R[i][j]) for i in range(3) for j in range(3)))
  
 
-    # 非零姿态也测一次
-    R3, _ = fk(joints, chain, {'joint2': 2.7925, 'joint3': 1.7454, 'joint5': -2.2689})
-    R4 = rpy_to_R(*R_to_rpy(R3))
-    print(max(abs(R4[i][j] - R3[i][j]) for i in range(3) for j in range(3)))   # < 1e-12
+    # # 非零姿态也测一次
+    # R3, _ = fk(joints, chain, {'joint2': 2.7925, 'joint3': 1.7454, 'joint5': -2.2689})
+    # R4 = rpy_to_R(*R_to_rpy(R3))
+    # print(max(abs(R4[i][j] - R3[i][j]) for i in range(3) for j in range(3)))   # < 1e-12
+    cases = [
+    {'id': 'case_zero',
+     'joint_state': {},
+     'scene_object_in_base_footprint': {'xyz': [0.5, -0.5, 0.3], 'rpy': [0, 0, 0]}},
 
-    q = R_to_quat(R3)
-    print(math.sqrt(sum(v*v for v in q))) 
+    {'id': 'case_arm',
+     'joint_state': {'lift_joint': 0.2, 'joint1': 0.4, 'joint2': -0.5,
+                     'joint3': 0.3, 'joint4': 0.2, 'joint5': -0.4, 'joint6': 0.6},
+     'scene_object_in_base_footprint': {'xyz': [0.8, 0.2, 0.5], 'rpy': [0.3, -0.2, 1.1]}},
+
+    {'id': 'case_folded',
+     'joint_state': {'joint2': 2.7925, 'joint3': 1.7454, 'joint5': -2.2689},
+     'scene_object_in_base_footprint': {'xyz': [0.4, 0.1, 0.05], 'rpy': [0.0, 0.0, 1.57]}},
+
+    {'id': 'case_origin',
+     'joint_state': {'lift_joint': 0.2},
+     'scene_object_in_base_footprint': {'xyz': [0.0, 0.0, 0.0], 'rpy': [0.0, 0.0, 0.0]}},
+    ]
+    for c in cases:
+        print(json.dumps(solve_case(c, joints, chain), ensure_ascii=False))
+
+
+    # q = R_to_quat(R3)
+    # print(math.sqrt(sum(v*v for v in q))) 
 if __name__ == '__main__':
     main()
