@@ -19,7 +19,7 @@ spec = importlib.util.spec_from_file_location('q2_impl', IMPL)
 q2 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q2)
 
-JOINTS = q2.load_joint(q2.DEFAULT_URDF)
+JOINTS = q2.load_joints(q2.DEFAULT_URDF)
 CHAIN = q2.build_chain(JOINTS)
 
 FAILS = []

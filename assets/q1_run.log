@@ -1,0 +1,5 @@
+[INFO] 输入目录: /home/yubin0813/bajie-match/inputs(1 个文件）
+[INFO] 输出目录: /home/yubin0813/bajie-match/answers
+[INFO] q1_demo_input.jsonl: 1 个测例 -> /home/yubin0813/bajie-match/answers/q1_demo_output.jsonl
+  - q1_all_seed7: 30.6s
+[DONE] 完成 1 个测例，失败 0 个，总耗时 31s

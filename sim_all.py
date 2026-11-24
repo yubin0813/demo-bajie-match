@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-HOME = '/home/yubin0813/bajie-match'
+HOME = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HOME, 'sim_test')
 IN_DIR = os.path.join(WORK, 'inputs')
 OUT_DIR = os.path.join(WORK, 'outputs')

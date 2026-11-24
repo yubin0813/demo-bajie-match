@@ -1,74 +1,233 @@
-# 八界杯初赛 · 题目一：关节分步驱动与 RViz 展示
+# 八界杯创新挑战赛 · 初赛作品
 
-## 环境
+本仓库为八界杯初赛三道题的作答：题一关节分步驱动与 RViz 展示、题二正向运动学与坐标变换、题三 Isaac Sim 触碰玩具。
 
-- Ubuntu 22.04 + ROS 2 Humble
-- 官方模型：`bajie_robot`（`urdf/bajie_robot.urdf.xacro`，10 个活动关节）
-- 可视化（可选）：
+## 一、作品信息
+
+| 项 | 内容 |
+|:--|:--|
+| 作品名称 | 八界杯初赛作答（题目一 / 题目二 / 题目三） |
+| 参赛者 / 团队 | `<报名姓名或团队名称>` |
+| 作品版本 | `<本次提交的 commit id>` |
+| 作品仓库 | `<AtomGit 仓库完整链接>` |
+| 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ⬜ 待实现 |
+
+## 二、目录结构
+
+```text
+.
+├── README.md
+├── sim_all.py                      # 题一 seed 0~127 回归测试
+├── src/
+│   ├── question1_project/          # 题一：rclpy 节点 + launch/rviz
+│   │   ├── launch/display_fixed.launch.py
+│   │   ├── rviz/display_fixed.rviz
+│   │   └── question1_project/test.py
+│   └── question2_project/          # 题二：纯 Python，无 ROS 依赖
+│       ├── q2.py                   # 核心 + 批量入口
+│       ├── check_q2.py             # 自检
+│       └── model/bajie_robot.urdf  # 官方模型展开文件
+├── inputs/                         # 官方测例（q1 / q2）
+├── answers/                        # 逐测例作答结果（真实运行生成）
+├── assets/                         # 各题完整终端日志
+├── docs/                           # 补充文档
+└── video/                          # 演示视频（题一、题三）
+```
+
+## 三、环境与依赖
+
+- Ubuntu 22.04 + **ROS 2 Humble**
+- **Python 3.10+**（题二只用标准库：`json` / `math` / `xml.etree.ElementTree` / `argparse` / `glob`）
+- 官方机器人模型：`bajie_robot`（URDF 仓库：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-urdf>）
+  - 题一 RViz 需要安装该包；题二使用的是展开后的 `model/bajie_robot.urdf`，无需安装。
+- 题三：Isaac Sim 4.5 + ROS 2 Bridge（待补）
+
+安装 `bajie_robot`（题一 RViz 用）：
+
+```bash
+mkdir -p ~/bajie_ws/src && cd ~/bajie_ws/src
+git clone https://atomgit.com/ecovacs-bajie/ecovacs-bajie-urdf.git
+cd ~/bajie_ws && colcon build --packages-select bajie_robot
+source install/setup.bash
+```
+
+## 四、题目一：关节分步驱动与 RViz 展示
+
+**源码**：`src/question1_project/question1_project/test.py`
+**启动文件**：`src/question1_project/launch/display_fixed.launch.py`
+**输入**：`inputs/q1_demo_input.jsonl`
+**输出**：`answers/q1_demo_output.jsonl`
+
+### 4.1 运行
+
+需要两个终端，都在作品仓库根目录执行。
+
+终端 A（RViz 可视化）：
 
 ```bash
 source /opt/ros/humble/setup.bash
-ros2 launch bajie_robot display_fixed.launch.py
+source ~/bajie_ws/install/setup.bash
+ros2 launch src/question1_project/launch/display_fixed.launch.py
 ```
 
-## 目录结构
-
-```
-inputs/                     官方/评测提供的输入 jsonl（每行一个测例）
-outputs/                    脚本输出，文件名把 input 换成 output
-src/question1_project/      ROS 2 包，核心脚本为 question1_project/test.py
-sim_all.py                  seed 0~127 回归测试脚本（模拟评测逐题调用）
-```
-
-## 运行
+终端 B（驱动关节并写答案）：
 
 ```bash
 source /opt/ros/humble/setup.bash
-
-# 读取 ~/bajie-match/inputs/*.jsonl，输出到 ~/bajie-match/outputs/
 python3 src/question1_project/question1_project/test.py
-
-# 也可指定目录
-python3 src/question1_project/question1_project/test.py \
-    --input-dir /path/to/inputs --output-dir /path/to/outputs
 ```
 
-脚本会扫描输入目录下所有 `*.jsonl`，文件内**每行一个测例**，逐个执行后按行写入对应输出文件。
+也可指定目录：
 
-## 测例输入
+```bash
+python3 src/question1_project/question1_project/test.py \
+    --input-dir inputs --output-dir answers
+```
+
+说明：
+
+- 本仓库的 `display_fixed.launch.py` 已修正官方 launch 的两个问题：`use_sim_time` 默认值不一致、`joint_state_publisher_gui` 与题一节点抢 `/joint_states`；因此**不再启动 GUI**，`/joint_states` 由题一脚本独占发布。
+- 脚本只匹配 `q1*.jsonl`，不会误读题二/题三的输入。
+
+### 4.2 输入与输出
+
+输入：
 
 ```json
 {"id": "q1_all_seed7", "step": "all", "seed": 7, "move_sec": 3.0, "pause_sec": 5.0}
 ```
 
-## 输出格式
-
-每行一个完整 JSON 对象：
+输出每行一个 JSON：
 
 - `id`、`step`：沿用输入；
-- `keyframes`：5 项，顺序固定为 `lift → head → arm → gripper_open → gripper_close`；
+- `keyframes`：5 项，顺序固定 `lift → head → arm → gripper_open → gripper_close`；
 - 每项 `joint_state` 含全部 10 个关节；
 - `final_joint_state`：流程结束时的 10 个关节值。
 
-## seed 规则
+### 4.3 seed 规则
 
-- `seed == 7`：直接使用题面示例中的目标位姿（保证与示例逐位一致）；
+- `seed == 7`：使用题面示例中的目标值，保证与示例一致；
 - 其它 seed：`random.Random(seed)` 在 URDF 限位内采样，结果可复现；
-  - `lift_joint` 0.10~0.40，`pitch_joint` -0.30~0.30
-  - `joint1`~`joint6` 限幅在 ±1.0（且不超出 URDF 限位）
-  - 夹爪张开 0.20~0.40，闭合 0
+  - `lift_joint` 0.10~0.40，`pitch_joint` -0.30~0.30；
+  - `joint1`~`joint6` 限幅在 ±1.0 且不超出 URDF 限位；
+  - 夹爪张开 0.20~0.40，闭合 0。
 
-> 题面只说明 `seed` 为随机种子，未规定 seed→目标位姿的算法。
-> 本实现保证：同一 seed 结果可复现、所有关节不超限、动作顺序与题面一致。
-
-## 动作时序
+### 4.4 动作时序
 
 每个阶段用 `move_sec` 从当前姿态线性插值到目标姿态（50 Hz 发布 `/joint_states`）；
-`lift`、`head`、`arm` 三段结束后各等待 `pause_sec`，夹爪张开后直接闭合（题面未要求停顿）。
+`lift`、`head`、`arm` 三段结束后各等待 `pause_sec`；夹爪张开后直接闭合。
 
-## 测试
+### 4.5 回归测试
 
 ```bash
-# 需要 ROS 2 环境；对 0~127 共 128 个 seed 逐个跑并校验输出结构与数值
+source /opt/ros/humble/setup.bash
 python3 sim_all.py
 ```
+
+对 0~127 共 128 个 seed 逐个运行并校验输出结构、关节集合、限位与 `final == 最后一帧`。
+
+运行日志见 `assets/q1_run.log`。
+
+## 五、题目二：正向运动学与坐标变换
+
+**源码**：`src/question2_project/q2.py`（核心 + 批量入口）
+**自检**：`src/question2_project/check_q2.py`
+**输入**：`inputs/q2_demo_input.jsonl`
+**输出**：`answers/q2_demo_output.jsonl`
+**依赖**：仅 Python 标准库，**不需要 ROS**
+
+### 5.1 运行
+
+在作品仓库根目录执行：
+
+```bash
+python3 src/question2_project/q2.py
+```
+
+可选参数：
+
+```bash
+python3 src/question2_project/q2.py \
+    --input-dir inputs --output-dir answers \
+    --urdf src/question2_project/model/bajie_robot.urdf
+```
+
+### 5.2 输入与输出
+
+输入每行：`id`、`joint_state`（10 个关节值）、`scene_object_in_base_footprint`（物体在底盘系的 `xyz`/`rpy`）。
+
+输出每行：`id`、`objects_link_in_base_footprint`、`scene_object_in_objects_link`，每个位姿含 `xyz` / `rpy` / `quat_xyzw`，保留 6 位小数。
+
+### 5.3 实现思路
+
+1. 解析官方 URDF，得到 31 个关节的 `type / parent / child / xyz / rpy / axis`；
+2. 从 `objects_link` 沿 `parent` 回溯到 `base_footprint`，得到 12 个关节的运动链；
+3. 沿链连乘变换：`T_i = Trans(xyz) · Rot(rpy) · Motion(q)`，得到夹爪在底盘系的位姿 `(R_link, t_link)`；
+4. 物体位姿换到夹爪系：`T_obj_in_link = (T_link)⁻¹ · T_obj`；
+5. 由旋转矩阵同时输出 `rpy` 与 `quat_xyzw`。
+
+完整公式、符号说明与自检项见 [`docs/Q2运行说明.md`](docs/Q2运行说明.md)、[`docs/变量表.md`](docs/变量表.md)。
+
+### 5.4 结果与自检
+
+`demo_zero` 的输出与官方示例 6 位小数一致：
+
+```text
+objects_link_in_base_footprint:
+  xyz       [1.103715, -0.062685, 0.629136]
+  rpy       [0.0, 0.000832, 0.0]
+  quat_xyzw [0.0, 0.000416, 0.0, 1.0]
+
+scene_object_in_objects_link:
+  xyz       [-0.603441, -0.437315, -0.329638]
+  rpy       [0.0, -0.000832, 0.0]
+  quat_xyzw [0.0, -0.000416, 0.0, 1.0]
+```
+
+自检：
+
+```bash
+python3 src/question2_project/check_q2.py
+```
+
+覆盖官方示例、无关关节不变性、`lift_joint` 纯 z 平移、`joint6` 只改姿态、往返变换、姿态表示自洽、输出结构。运行日志见 `assets/q2_run.log` 与 `assets/q2_selfcheck.log`。
+
+## 六、题目三：Isaac Sim 触碰玩具（待实现）
+
+- 源码目录：`src/question3_project/`（待补）
+- 输入：`inputs/q3_demo_input.jsonl`（三个玩具测例）
+- 输出：`answers/q3_demo_output.jsonl`
+- 运行前提：Isaac Sim 4.5 打开官方场景 `scene/abr_scene.usd`，启用 ROS 2 Bridge；话题 `/joint_states` 与 `/actuator/motor/joint/ctrl`
+- 状态：⬜ 待实现，完成后在本节补充场景加载、桥接配置、启动命令与视频说明。
+
+## 七、材料说明
+
+| 目录 | 内容 |
+|:--|:--|
+| `inputs/` | 官方测例，每行一个 JSON |
+| `answers/` | 逐个测例的作答结果，由程序真实运行生成 |
+| `assets/` | 各题完整终端 `.log` |
+| `docs/` | 运行说明、变量表、核心公式 |
+| `video/` | 题一 RViz 演示、题三 Isaac Sim 触碰演示（单文件 ≤ 30 MB） |
+
+## 八、复现步骤
+
+1. 克隆本仓库，进入仓库根目录。
+2. 题二（最快验证环境）：`python3 src/question2_project/q2.py`，检查 `answers/q2_demo_output.jsonl`。
+3. 题一：按第 4.1 节启动 RViz 与驱动脚本，检查 `answers/q1_demo_output.jsonl`。
+4. 题一回归（可选）：`python3 sim_all.py`。
+5. 题二自检（可选）：`python3 src/question2_project/check_q2.py`。
+6. 题三：按第 6 节（待补）启动 Isaac Sim 后运行。
+
+## 九、已知限制
+
+- 题三尚未实现，`answers/q3_demo_output.jsonl` 待补。
+- 题一 RViz 演示依赖官方 `bajie_robot` 包；本仓库已附带修正后的 launch 与 rviz 配置。
+- 题二的 `model/bajie_robot.urdf` 由官方 xacro 展开得到，未改动任何 `origin`；生成命令见 `docs/Q2运行说明.md`。
+- 题一视频、题三视频待录制并放入 `video/`。
+
+## 十、参考
+
+- 比赛仓库：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-competition>
+- URDF 资源：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-urdf>
+- Isaac Sim 资源：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-sim>

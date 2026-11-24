@@ -25,9 +25,9 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 
-BASE_DIR = os.path.expanduser('~/bajie-match')
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 DEFAULT_INPUT_DIR = os.path.join(BASE_DIR, 'inputs')
-DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'outputs')
+DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'answers')
 
 NAMES = ['lift_joint', 'pitch_joint', 'joint1', 'joint2', 'joint3',
          'joint4', 'joint5', 'joint6', 'arm_finger_joint1', 'arm_finger_joint2']
@@ -177,9 +177,9 @@ def main():
     parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args()
 
-    input_files = sorted(glob.glob(os.path.join(args.input_dir, '*.jsonl')))
+    input_files = sorted(glob.glob(os.path.join(args.input_dir, 'q1*.jsonl')))
     if not input_files:
-        print(f'[ERROR] {args.input_dir} 下没有 jsonl 输入文件', file=sys.stderr)
+        print(f'[ERROR] {args.input_dir} 下没有 q1*.jsonl 输入', file=sys.stderr)
         return 1
     os.makedirs(args.output_dir, exist_ok=True)
     print(f'[INFO] 输入目录: {args.input_dir}({len(input_files)} 个文件）')
