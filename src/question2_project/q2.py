@@ -1,8 +1,17 @@
+import argparse
+import glob
 import json
+import math
 import os
 import pathlib
-import math
+import sys
 import xml.etree.ElementTree as ET
+
+BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+DEFAULT_INPUT_DIR = os.path.join(BASE_DIR, 'inputs')
+DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'answers')
+DEFAULT_URDF = os.path.join(BASE_DIR, 'src/question2_project/model/bajie_robot.urdf')
+
 def load_joint(path):
     joints = {}
     root = ET.parse(path).getroot()
@@ -26,7 +35,7 @@ def build_chain(joints, leaf='objects_link', root='base_footprint'):
         leaf = joints[joint]['parent']
     return chain[::-1]
 
-def mat_mul(A,B):
+def mat_mul(A,B):  
     ans = [[0.0] * 3 for _ in range(3)]
     for i in range(3):
         for j in range(3):
@@ -167,64 +176,52 @@ def solve_case(inp,joints,chain):
         'scene_object_in_objects_link': pose_dict(R_lo,t_lo)
     }
 
+def output_filename(input_name):
+    """q2_demo_input.jsonl -> q2_demo_output.jsonl；其它名字追加 _output。"""
+    if 'input' in input_name:
+        return input_name.replace('input', 'output')
+    stem, ext = os.path.splitext(input_name)
+    return f'{stem}_output{ext or ".jsonl"}'
+
 def main():
-    joints = load_joint('/home/yubin0813/bajie-match/src/question2_project/model/bajie_robot.urdf')
-    A = [[1,1,1],[1,1,1],[1,1,1]]
-    B = [[1,2,3],[4,5,6],[7,8,9]]
-    I = [[1,0,0],[0,1,0],[0,0,1]]
-    L = [1,1,1]
-    # for name,j in joints.items():
-    #     print(name, j['type'], j['parent'], '->', j['child'])
-    # print(len(joints))
-    # print(joints['object_joint'])
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input-dir', default=DEFAULT_INPUT_DIR)
+    parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument('--urdf', default=DEFAULT_URDF)
+    args = parser.parse_args()
+
+    joints = load_joint(args.urdf)
     chain = build_chain(joints)
-    # print(len(chain), all(name in joints for name in chain))
-    # for i in chain:
-    #     print(i,end='->')
-    # print(mat_mul(B,I))
-    # print(mat_vec(B,L))
-    # print(mat_vec(axis_angle_R([0,0,1], math.pi/2), [1,0,0]))
-    # print(mat_vec(rpy_to_R(0, 0, 0), [1,2,3])) 
-    # print(mat_vec(rpy_to_R(0, 1.5708, 0), [0,0,1]))             # ≈ [1, 0, -3.67e-6]
-    # print(mat_vec(axis_angle_R([0,0,1], math.pi/2), [1,0,0]))   # ≈ [0, 1, 0]
-    # print(mat_vec(axis_angle_R([0,0,2], math.pi/2), [1,0,0]))
-    # R, t = fk(joints, chain, {})
+    print(f'[INFO] 运动链: {" -> ".join(chain)}')
 
-    # print([round(v, 6) for v in R_to_rpy(R)])
+    input_files = sorted(glob.glob(os.path.join(args.input_dir, 'q2*.jsonl')))
+    if not input_files:
+        print(f'[ERROR] {args.input_dir} 下没有 q2*.jsonl 输入', file=sys.stderr)
+        return 1
+    os.makedirs(args.output_dir, exist_ok=True)
 
-    # print([round(v, 6) for v in R_to_quat(R)])
+    total = 0
+    failed = 0
+    for path in input_files:
+        name = os.path.basename(path)
+        with open(path) as f:
+            cases = [json.loads(line) for line in f if line.strip()]
+        out_path = os.path.join(args.output_dir, output_filename(name))
+        print(f'[INFO] {name}: {len(cases)} 个测例 -> {out_path}')
+        with open(out_path, 'w') as fo:
+            for inp in cases:
+                try:
+                    out = solve_case(inp, joints, chain)
+                except Exception as exc:
+                    failed += 1
+                    print(f'[ERROR] {inp.get("id")}: {exc!r}', file=sys.stderr)
+                    continue
+                fo.write(json.dumps(out) + '\n')
+                fo.flush()
+                total += 1
+                print(f'  - {out["id"]}')
+    print(f'[DONE] 完成 {total} 个测例，失败 {failed} 个')
+    return 0
 
-    # R2 = rpy_to_R(*R_to_rpy(R))
-    # print(max(abs(R2[i][j] - R[i][j]) for i in range(3) for j in range(3)))
- 
-
-    # # 非零姿态也测一次
-    # R3, _ = fk(joints, chain, {'joint2': 2.7925, 'joint3': 1.7454, 'joint5': -2.2689})
-    # R4 = rpy_to_R(*R_to_rpy(R3))
-    # print(max(abs(R4[i][j] - R3[i][j]) for i in range(3) for j in range(3)))   # < 1e-12
-    cases = [
-    {'id': 'case_zero',
-     'joint_state': {},
-     'scene_object_in_base_footprint': {'xyz': [0.5, -0.5, 0.3], 'rpy': [0, 0, 0]}},
-
-    {'id': 'case_arm',
-     'joint_state': {'lift_joint': 0.2, 'joint1': 0.4, 'joint2': -0.5,
-                     'joint3': 0.3, 'joint4': 0.2, 'joint5': -0.4, 'joint6': 0.6},
-     'scene_object_in_base_footprint': {'xyz': [0.8, 0.2, 0.5], 'rpy': [0.3, -0.2, 1.1]}},
-
-    {'id': 'case_folded',
-     'joint_state': {'joint2': 2.7925, 'joint3': 1.7454, 'joint5': -2.2689},
-     'scene_object_in_base_footprint': {'xyz': [0.4, 0.1, 0.05], 'rpy': [0.0, 0.0, 1.57]}},
-
-    {'id': 'case_origin',
-     'joint_state': {'lift_joint': 0.2},
-     'scene_object_in_base_footprint': {'xyz': [0.0, 0.0, 0.0], 'rpy': [0.0, 0.0, 0.0]}},
-    ]
-    for c in cases:
-        print(json.dumps(solve_case(c, joints, chain), ensure_ascii=False))
-
-
-    # q = R_to_quat(R3)
-    # print(math.sqrt(sum(v*v for v in q))) 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
