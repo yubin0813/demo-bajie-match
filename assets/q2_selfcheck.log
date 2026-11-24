@@ -1,0 +1,25 @@
+1) 官方 demo_zero 示例
+  [OK]   id 沿用
+  [OK]   objects_link 位姿
+  [OK]   scene_object 位姿
+2) 无关关节不应影响结果
+  [OK]   {'pitch_joint': 1.0} 不改变输出
+  [OK]   {'arm_finger_joint1': 0.5, 'arm_finger_joint2': 0.5} 不改变输出
+3) lift_joint 是纯 z 平移
+  [OK]   lift +0.2 -> z +0.2
+4) joint6 只改姿态
+  [OK]   位置不变
+  [OK]   姿态改变
+5) 往返变换
+  [OK]   旋转可还原
+  [OK]   平移可还原
+6) 姿态表示自洽
+  [OK]   rpy 可还原矩阵
+  [OK]   四元数模长 1
+7) answers 输出结构
+  [OK]   只有 1 行
+  [OK]   顶层字段齐全
+  [OK]   位姿字段齐全
+  [OK]   姿态与官方一致
+
+[PASS] 题二自检全部通过

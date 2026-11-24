@@ -1,0 +1,4 @@
+[INFO] 运动链: base_joint -> lift_base_joint -> lift_joint -> arm_base_joint -> joint1 -> joint2 -> joint3 -> joint4 -> joint5 -> joint6 -> gripper_joint -> object_joint
+[INFO] q2_demo_input.jsonl: 1 个测例 -> /home/yubin0813/bajie-match/answers/q2_demo_output.jsonl
+  - demo_zero
+[DONE] 完成 1 个测例，失败 0 个
