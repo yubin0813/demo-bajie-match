@@ -149,6 +149,21 @@ def load_cases(input_dir):
     return cases
 
 
+def load_case_params(spec):
+    """解析按测例覆盖参数：JSON 字符串或 JSON 文件路径。"""
+    if not spec:
+        return {}
+    if os.path.exists(spec):
+        with open(spec, encoding='utf-8') as fin:
+            return json.load(fin)
+    return json.loads(spec)
+
+
+def case_override(case, params):
+    """按 id 或 name 查覆盖参数。"""
+    return params.get(case.get('id')) or params.get(case.get('name')) or {}
+
+
 def toy_in_base(case):
     """玩具在底盘系下的位姿：(R_toy_base, t_toy_base)。"""
     # 底盘在世界系下的位姿 T_base_world
@@ -444,13 +459,17 @@ def run_case(node, case, joints, chain, limits, args):
     node.move_to(init_target, args.reset_sec, args.profile)
     node.wait_until(init_target, timeout=args.settle_sec)
 
-    # 3) 目标点 = 玩具中心在底盘系下的位置 + 抬高量
+    # 3) 目标点 = 玩具中心在底盘系下的位置 + 抬高量；允许按测例覆盖
+    override = case_override(case, args.case_params)
+    z_offset = override.get('z_offset', args.z_offset)
+    lift = override.get('lift', args.lift)
+
     _, toy_base = toy_in_base(case)
-    target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
+    target = [toy_base[0], toy_base[1], toy_base[2] + z_offset]
     LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
     # 4) 位置 IK（只用 6 个臂关节）
-    fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
+    fixed = {LIFT_JOINT: lift} if lift is not None else {}
     init_q = {n: init_state[n] for n in IK_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                            init_q, make_seeds(init_q), fixed=fixed)
@@ -522,6 +541,9 @@ def main():
     parser.add_argument('--z-offset', type=float, default=0.03)
     parser.add_argument('--lift', type=float, default=None,
                         help='固定升降高度（米）；不给则让 IK 自己决定')
+    parser.add_argument('--case-params', default=None,
+                        help='按测例覆盖参数（JSON 字符串或文件），'
+                             '如 {"touch_toy_1": {"lift": 0.1, "z_offset": 0.03}}')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--reset-sec', type=float, default=4.0)
     parser.add_argument('--move-sec', type=float, default=6.0)
@@ -552,6 +574,7 @@ def main():
                         help='第三个玩具闭合后保留的指尖间距（米）')
 
     args = parser.parse_args()
+    args.case_params = load_case_params(args.case_params)
 
     # 读全部测例；--only 只用于调试单个玩具
     cases = load_cases(args.input_dir)
@@ -568,17 +591,21 @@ def main():
     # --dry-run：只打印目标点与 IK，不发任何控制消息
     if args.dry_run:
         for case in cases:
+            override = case_override(case, args.case_params)
+            z_offset = override.get('z_offset', args.z_offset)
+            lift = override.get('lift', args.lift)
+
             _, t_toy_base = toy_in_base(case)
-            target = [t_toy_base[0], t_toy_base[1], t_toy_base[2] + args.z_offset]
+            target = [t_toy_base[0], t_toy_base[1], t_toy_base[2] + z_offset]
             LOGGER.info(f'[CASE] {case["id"]} ({case.get("name", "")})')
             LOGGER.info(f'  toy(base)    = [{t_toy_base[0]:.4f}, {t_toy_base[1]:.4f}, '
                   f'{t_toy_base[2]:.4f}]')
             LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
-                  f'{target[2]:.4f}]  (z_offset={args.z_offset:+.3f})')
+                  f'{target[2]:.4f}]  (z_offset={z_offset:+.3f}, lift={lift})')
 
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
-            fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
+            fixed = {LIFT_JOINT: lift} if lift is not None else {}
             init_q = {n: init_state[n] for n in IK_JOINTS}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                                    init_q, make_seeds(init_q), fixed=fixed)
