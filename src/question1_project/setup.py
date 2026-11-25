@@ -15,7 +15,7 @@ setup(
     zip_safe=True,
     maintainer='yubin0813',
     maintainer_email='lyb1437585448@qq.com',
-    description='TODO: Package description',
+    description='八界杯初赛题一：关节分步驱动与 RViz 展示',
     license='Apache-2.0',
     extras_require={
         'test': [
@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'q1 = question1_project.q1:main',
         ],
     },
 )

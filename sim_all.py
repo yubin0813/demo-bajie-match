@@ -12,18 +12,13 @@ WORK = os.path.join(HOME, 'sim_test')
 IN_DIR = os.path.join(WORK, 'inputs')
 OUT_DIR = os.path.join(WORK, 'outputs')
 SCRIPT = os.path.join(HOME, 'src/question1_project/question1_project/q1.py')
-NAMES = ['lift_joint', 'pitch_joint', 'joint1', 'joint2', 'joint3',
-         'joint4', 'joint5', 'joint6', 'arm_finger_joint1', 'arm_finger_joint2']
-LIMITS = {
-    'lift_joint': (0.0, 0.44), 'pitch_joint': (-3.14, 3.14),
-    'joint1': (-3.12, 3.12), 'joint2': (-3.12, 3.12), 'joint3': (-2.77, 3.47),
-    'joint4': (-3.12, 3.12), 'joint5': (-3.12, 2.61), 'joint6': (-3.12, 3.12),
-    'arm_finger_joint1': (0.0, 0.506), 'arm_finger_joint2': (0.0, 0.506),
-}
-
 spec = importlib.util.spec_from_file_location('q1mod', SCRIPT)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
+
+# 直接复用 q1 的关节名与限位，避免两处各写一份
+NAMES = mod.NAMES
+LIMITS = mod.LIMITS
 
 os.makedirs(IN_DIR, exist_ok=True)
 os.makedirs(OUT_DIR, exist_ok=True)

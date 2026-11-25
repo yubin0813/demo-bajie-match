@@ -3,7 +3,7 @@
 <package format="3">
   <name>question1_project</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>八界杯初赛题一：关节分步驱动与 RViz 展示</description>
   <maintainer email="lyb1437585448@qq.com">yubin0813</maintainer>
   <license>Apache-2.0</license>
 
