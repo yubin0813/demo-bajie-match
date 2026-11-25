@@ -46,6 +46,14 @@ ALL_JOINTS = ['lift_joint', 'pitch_joint'] + ARM_JOINTS + FINGER_JOINTS
 # 控制频率：50 Hz，即每 20 ms 发一帧关节目标
 HZ = 50.0
 
+# 数值参数（集中在此，避免散落在函数里）
+STATE_TIMEOUT = 10.0      # 等 /joint_states 的默认超时（秒）
+IK_EPS = 1e-5             # 数值雅可比差分步长（弧度）
+IK_DAMPING = 1e-4         # 阻尼最小二乘的 λ²
+IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
+IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
+FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
+
 
 def quintic(s):
     """五次多项式：两端速度和加速度为 0。"""
@@ -92,15 +100,24 @@ def load_cases(input_dir):
     cases = []
     for path in sorted(glob.glob(os.path.join(input_dir, 'q3*.jsonl'))):
         with open(path) as fin:
-            for line in fin:
-                if line.strip():
+            for lineno, line in enumerate(fin, 1):
+                if not line.strip():
+                    continue
+                try:
                     cases.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    print(f'[WARN] 跳过坏行 {path}:{lineno}: {exc}',
+                          file=sys.stderr)
     return cases
 
 
 def toy_in_base(case):
     """玩具在底盘系下的位姿：(R_toy_base, t_toy_base)。"""
     # 底盘在世界系下的位姿 T_base_world
+    for key in ('base_footprint_in_world', 'scene_object_in_world'):
+        if key not in case:
+            raise ValueError(f'{case.get("id")} 缺少字段 {key}')
+
     base = case['base_footprint_in_world']
     R_bw = q2.rpy_to_R(*base['rpy'])
     t_bw = list(base['xyz'])
@@ -152,7 +169,7 @@ def numeric_jacobian(joints, chain, full_state, q):
     # 当前 TCP 位置作为基准
     p0, _ = arm_fk(joints, chain, full_state, q)
     jac = [[0.0] * 6 for _ in range(3)]
-    eps = 1e-5
+    eps = IK_EPS
 
     # 第 k 列 = TCP 对第 k 个关节的偏导，用中心差分的前向形式近似
     for k, name in enumerate(ARM_JOINTS):
@@ -190,7 +207,7 @@ def solve_linear(A, b):
 def dls_step(jac, err):
     """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
     # 阻尼项：J 接近奇异时抑制 dq 爆炸
-    lam = 1e-4
+    lam = IK_DAMPING
     A = [[sum(jac[i][k] * jac[j][k] for k in range(6)) + (lam if i == j else 0.0)
           for j in range(3)] for i in range(3)]
 
@@ -200,8 +217,8 @@ def dls_step(jac, err):
 
     # 单步限幅，避免一次转动过大
     step = max(abs(v) for v in dq)
-    if step > 0.2:
-        dq = [v * 0.2 / step for v in dq]
+    if step > IK_MAX_STEP:
+        dq = [v * IK_MAX_STEP / step for v in dq]
     return dq
 
 
@@ -243,7 +260,7 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
         p, _ = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
         travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
-        cost = err + 0.01 * travel
+        cost = err + IK_TRAVEL_WEIGHT * travel
         if best is None or cost < best[0]:
             best = (cost, q, err)
 
@@ -356,7 +373,7 @@ def run_case(node, case, joints, chain, limits, args):
     print(f'[CASE] {case_id} ({case.get("name", "")})')
 
     # 1) 等仿真状态
-    if not node.wait_state(10.0):
+    if not node.wait_state(args.state_timeout):
         raise RuntimeError('没有收到 /joint_states')
 
     # 2) 回到输入给的初始关节角
@@ -385,11 +402,11 @@ def run_case(node, case, joints, chain, limits, args):
     servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
 
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
-    if args.close_third and case_id == 'touch_toy_3':
+    close_match = (case.get('name') == args.close_on or case_id == args.close_on)
+    if args.close_third and close_match:
         print(f'  [GRIP] 已到达目标，夹爪留 {args.finger_gap * 1000:.1f} mm 间距 ...')
         # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m；反解出需要的关节角
-        finger_len = 0.1
-        close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * finger_len)))
+        close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * FINGER_LENGTH)))
         closed = {n: close_angle for n in FINGER_JOINTS}
         node.move_to(with_fingers(q_ref, closed), args.close_sec, args.profile)
         fingers = closed
@@ -418,7 +435,10 @@ def run_case(node, case, joints, chain, limits, args):
     }
 
     dist = norm([t_link[i] - t_toy_base[i] for i in range(3)])
+    dist_target = norm([t_link[i] - target[i] for i in range(3)])
     print(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
+    if dist_target > 2.0 * args.tol:
+        print(f'[WARN] TCP 未收敛，离目标 {dist_target * 1000:.1f} mm', file=sys.stderr)
     return answer
 
 
@@ -439,6 +459,10 @@ def main():
     parser.add_argument('--servo-sec', type=float, default=1.0)
     parser.add_argument('--servo-gain', type=float, default=0.7)
     parser.add_argument('--tol', type=float, default=0.005)
+    parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
+                        help='等 /joint_states 的超时（秒）')
+    parser.add_argument('--close-on', default='soft_toy',
+                        help='哪个玩具到位后闭合夹爪（按 name 或 id 匹配）')
     parser.add_argument('--close-third', dest='close_third', action='store_true',
                         default=True, help='第三个玩具到位后闭合夹爪（默认开）')
     parser.add_argument('--no-close-third', dest='close_third', action='store_false')
