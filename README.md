@@ -7,9 +7,9 @@
 | 项 | 内容 |
 |:--|:--|
 | 作品名称 | 八界杯初赛作答（题目一 / 题目二 / 题目三） |
-| 参赛者 / 团队 | `<报名姓名或团队名称>` |
+| 参赛者 / 团队 | `骆裕彬、闫家豪` |
 | 作品版本 | `<本次提交的 commit id>` |
-| 作品仓库 | `<AtomGit 仓库完整链接>` |
+| 作品仓库 | `https://atomgit.com/gcw_txvRMZg5/demo-bin-hao` |
 | 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ✅ 已完成（答案已生成） |
 
 ## 二、目录结构
@@ -110,7 +110,7 @@ python3 src/question1_project/question1_project/q1.py \
 ### 4.3 seed 规则
 
 - `seed == 7`：使用题面示例中的目标值，保证与示例一致；
-- 其它 seed：`random.Random(seed)` 在 URDF 限位内采样，结果可复现；
+- 其它 seed：用 `random.Random(seed)` 在 URDF 限位内**确定性地**采样——同一个 `seed` 每次得到完全相同的目标值，不同 `seed` 得到不同目标；
   - `lift_joint` 0.10~0.40，`pitch_joint` -0.30~0.30；
   - `joint1`~`joint6` 限幅在 ±1.0 且不超出 URDF 限位；
   - 夹爪张开 0.20~0.40，闭合 0。
