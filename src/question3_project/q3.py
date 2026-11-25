@@ -44,13 +44,13 @@ LIFT_JOINT = 'lift_joint'
 PITCH_JOINT = 'pitch_joint'
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 FINGER_JOINTS = ['arm_finger_joint1', 'arm_finger_joint2']
-# 位置 IK 只用 6 个臂关节。
-# lift_joint / pitch_joint 不参与：升降会把手腕折进结构，pitch 是头部关节。
-IK_JOINTS = ARM_JOINTS
-# 控制消息只发 6 臂 + 2 手指，不动升降和头部
-CONTROL_JOINTS = ARM_JOINTS + FINGER_JOINTS
+# 位置 IK：升降 + 6 个臂关节。
+# pitch_joint 是头部俯仰（lift_link -> head_pitch_link），不在手臂链上，不参与。
+IK_JOINTS = [LIFT_JOINT] + ARM_JOINTS
+# 控制消息发升降 + 6 臂 + 2 手指，不动头部
+CONTROL_JOINTS = IK_JOINTS + FINGER_JOINTS
 # 读取/写答案仍用完整的 10 个关节
-ALL_JOINTS = [LIFT_JOINT, PITCH_JOINT] + CONTROL_JOINTS
+ALL_JOINTS = [PITCH_JOINT] + CONTROL_JOINTS
 
 # 控制频率：50 Hz，即每 20 ms 发一帧关节目标
 LOGGER = rclpy.logging.get_logger('q3')
@@ -63,6 +63,7 @@ IK_EPS = 1e-5             # 数值雅可比差分步长（弧度）
 IK_DAMPING = 1e-4         # 阻尼最小二乘的 λ²
 IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
 IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
+IK_LIFT_WEIGHT = 2.0      # 升降 1 米折算成多少弧度的行程
 FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
 
 
@@ -237,6 +238,12 @@ def make_seeds(init_q):
     """初始解 + 升降/俯仰/joint1/joint2 偏置，避免陷入局部极小。"""
     seeds = [dict(init_q)]
 
+    # 升降：多给几个高度，让 IK 自己决定要不要用
+    for lift in (0.10, 0.20, 0.30):
+        seed = dict(init_q)
+        seed[LIFT_JOINT] = lift
+        seeds.append(seed)
+
     # joint1 是“绕臂轴转”，多给几个相差较大的起点，覆盖不同解分支
     for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
         seed = dict(init_q)
@@ -270,7 +277,8 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
         # 该起点的最终误差；再加一点“关节行程”权重，避免舍近求远
         p, _ = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
-        travel = sum(abs(q[n] - init_q[n]) for n in IK_JOINTS)
+        travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
+        travel += IK_LIFT_WEIGHT * abs(q[LIFT_JOINT] - init_q[LIFT_JOINT])
         cost = err + IK_TRAVEL_WEIGHT * travel
         if best is None or cost < best[0]:
             best = (cost, q, err)
