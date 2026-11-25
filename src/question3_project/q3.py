@@ -438,9 +438,17 @@ def run_case(node, case, joints, chain, limits, args):
     node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
     node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
 
-    # 6) 闭环修正：仿真控制器有静差，纯 IK 到不了
-    q_ref = dict(q_goal)
-    servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed)
+    # 6) 闭环修正前先检查轨迹是否真的走到了；没到就跳过，避免硬推
+    actual_move = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+    _, t_move = q2.fk(joints, chain, actual_move)
+    move_err = norm([target[i] - t_move[i] for i in range(3)])
+
+    if move_err > args.move_tol:
+        LOGGER.warn(f'[WARN] 轨迹未到位（离目标 {move_err * 1000:.0f} mm），'
+                    f'跳过伺服修正以免推挤机器人')
+    else:
+        q_ref = dict(q_goal)
+        servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed)
 
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
     close_match = (case.get('name') == args.close_on or case_id == args.close_on)
@@ -502,6 +510,8 @@ def main():
     parser.add_argument('--servo-max-offset', type=float, default=0.35,
                         help='q_ref 相对 IK 解的最大偏移（弧度），防止积分饱和')
     parser.add_argument('--tol', type=float, default=0.005)
+    parser.add_argument('--move-tol', type=float, default=0.10,
+                        help='轨迹走完后允许的 TCP 误差；超过则跳过伺服')
     parser.add_argument('--lift', type=float, default=None,
                         help='固定升降高度（米）；不给则让 IK 自己决定')
     parser.add_argument('--lift-weight', type=float, default=IK_LIFT_WEIGHT,
