@@ -10,7 +10,7 @@
 | 参赛者 / 团队 | `<报名姓名或团队名称>` |
 | 作品版本 | `<本次提交的 commit id>` |
 | 作品仓库 | `<AtomGit 仓库完整链接>` |
-| 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 🔄 代码完成，待仿真运行 |
+| 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ✅ 已完成（答案已生成） |
 
 ## 二、目录结构
 
@@ -75,6 +75,9 @@ ros2 launch src/question1_project/launch/display_fixed.launch.py
 ```bash
 source /opt/ros/humble/setup.bash
 python3 src/question1_project/question1_project/q1.py
+
+# 或编译后（setup.py 已注册入口点）
+# ros2 run question1_project q1
 ```
 
 也可指定目录：
@@ -229,6 +232,8 @@ python3 src/question3_project/q3.py --only touch_toy_1
 
 每个测例的流程：回初始位 → 位置 IK → 轨迹发布 → 闭环伺服 → 读实际关节角 → 写答案。
 
+第三个玩具（`soft_toy`）在到位后会闭合夹爪，但保留约 2 mm 间距（`--finger-gap` 可调）；其他两个玩具不闭合。
+
 ### 6.3 输出
 
 `answers/q3_demo_output.jsonl`，每行包含：
@@ -262,7 +267,7 @@ python3 src/question3_project/q3.py --only touch_toy_1
 
 ## 九、已知限制
 
-- 题三依赖 Isaac Sim 场景与 ROS 2 Bridge，未在无仿真环境下验证。
+- 题三答案需在 Isaac Sim + ROS 2 Bridge 环境下生成，仓库中的 `answers/q3_demo_output.jsonl` 为实跑结果。
 - 题一 RViz 演示依赖官方 `bajie_robot` 包；本仓库已附带修正后的 launch 与 rviz 配置。
 - 题二的 `model/bajie_robot.urdf` 由官方 xacro 展开得到，未改动任何 `origin`；生成命令见 `docs/Q2运行说明.md`。
 - 题一视频、题三视频待录制并放入 `video/`。
