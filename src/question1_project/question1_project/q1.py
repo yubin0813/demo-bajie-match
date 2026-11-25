@@ -1,13 +1,13 @@
 """题目一：关节分步驱动 + RViz 展示（批量读取 inputs/ 下的 jsonl）。
 
 约定：
-    ~/bajie-match/inputs/*.jsonl    官方/评测准备好的输入文件（每行一个测例）
-    ~/bajie-match/outputs/*.jsonl   对应输出，文件名把 input 换成 output
+    ~/bajie-match/inputs/q1*.jsonl    官方/评测准备好的输入文件（每行一个测例）
+    ~/bajie-match/answers/*.jsonl     对应输出，文件名把 input 换成 output
 
 用法：
     source /opt/ros/humble/setup.bash
-    python3 test.py
-    python3 test.py --input-dir /path/to/inputs --output-dir /path/to/outputs
+    python3 q1.py
+    python3 q1.py --input-dir /path/to/inputs --output-dir /path/to/answers
 
 每个测例的输入字段：id / step / seed / move_sec / pause_sec
 每个测例输出一行 JSON：id / step / keyframes / final_joint_state
@@ -20,6 +20,7 @@ import os
 import random
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import rclpy
 from rclpy.node import Node
@@ -28,22 +29,31 @@ from sensor_msgs.msg import JointState
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 DEFAULT_INPUT_DIR = os.path.join(BASE_DIR, 'inputs')
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'answers')
+DEFAULT_URDF = os.path.join(BASE_DIR, 'src/question2_project/model/bajie_robot.urdf')
 
 NAMES = ['lift_joint', 'pitch_joint', 'joint1', 'joint2', 'joint3',
          'joint4', 'joint5', 'joint6', 'arm_finger_joint1', 'arm_finger_joint2']
 
-LIMITS = {
-    'lift_joint': (0.0, 0.44),
-    'pitch_joint': (-3.14, 3.14),
-    'joint1': (-3.12, 3.12),
-    'joint2': (-3.12, 3.12),
-    'joint3': (-2.77, 3.47),
-    'joint4': (-3.12, 3.12),
-    'joint5': (-3.12, 2.61),
-    'joint6': (-3.12, 3.12),
-    'arm_finger_joint1': (0.0, 0.506),
-    'arm_finger_joint2': (0.0, 0.506),
-}
+STATE_TOPIC = '/joint_states'
+HZ = 50.0
+STARTUP_WAIT = 1.0
+
+
+def load_limits(path):
+    """从 URDF 读关节限位，避免和模型各写一份。"""
+    limits = {}
+    for joint in ET.parse(path).getroot().findall('joint'):
+        limit = joint.find('limit')
+        if limit is None:
+            continue
+        lower, upper = limit.get('lower'), limit.get('upper')
+        if lower is None or upper is None:
+            continue
+        limits[joint.get('name')] = (float(lower), float(upper))
+    return limits
+
+
+LIMITS = load_limits(DEFAULT_URDF)
 
 # README 中 seed=7 的示例值，保证与题面示例完全一致
 DEMO_SEED7 = {
@@ -84,7 +94,7 @@ def targets_from_seed(seed):
 def output_filename(input_name):
     """q1_demo_input.jsonl -> q1_demo_output.jsonl；其它名字追加 _output。"""
     if 'input' in input_name:
-        return input_name.replace('input', 'output')
+        return input_name.replace('input', 'output', 1)
     stem, ext = os.path.splitext(input_name)
     return f'{stem}_output{ext or ".jsonl"}'
 
@@ -92,7 +102,7 @@ def output_filename(input_name):
 class Q1(Node):
     def __init__(self):
         super().__init__('q1')
-        self.publisher_ = self.create_publisher(JointState, '/joint_states', 5)
+        self.publisher_ = self.create_publisher(JointState, STATE_TOPIC, 5)
         self.q = [0.0] * 10
         self.keyframes = []
         self.idx = {
@@ -114,7 +124,7 @@ class Q1(Node):
         self.publisher_.publish(msg)
         self.q = list(msg.position)
 
-    def move_to(self, move_sec, target, hz=50):
+    def move_to(self, move_sec, target, hz=HZ):
         q0 = list(self.q)
         n = max(1, int(move_sec * hz))
         for k in range(n + 1):
@@ -141,27 +151,45 @@ class Q1(Node):
         seed = int(inp.get('seed', 7))
         move = float(inp.get('move_sec', 3.0))
         pause = float(inp.get('pause_sec', 5.0))
-        if inp.get('step', 'all') != 'all':
-            self.get_logger().warn(f"step={inp.get('step')}，按 all 处理")
+        step = inp.get('step', 'all')
         lift, pitch, arm, open_v = targets_from_seed(seed)
 
-        self.phase(self.idx['lift'], [lift], move)
-        self.hold(pause)
-        self.record('lift')
+        def do_lift():
+            self.phase(self.idx['lift'], [lift], move)
+            self.hold(pause)
+            self.record('lift')
 
-        self.phase(self.idx['head'], [pitch], move)
-        self.hold(pause)
-        self.record('head')
+        def do_head():
+            self.phase(self.idx['head'], [pitch], move)
+            self.hold(pause)
+            self.record('head')
 
-        self.phase(self.idx['arm'], arm, move)
-        self.hold(pause)
-        self.record('arm')
+        def do_arm():
+            self.phase(self.idx['arm'], arm, move)
+            self.hold(pause)
+            self.record('arm')
 
-        self.phase(self.idx['gripper'], [open_v, open_v], move)
-        self.record('gripper_open')
+        def do_gripper():
+            self.phase(self.idx['gripper'], [open_v, open_v], move)
+            self.record('gripper_open')
+            self.phase(self.idx['gripper'], [0.0, 0.0], move)
+            self.record('gripper_close')
 
-        self.phase(self.idx['gripper'], [0.0, 0.0], move)
-        self.record('gripper_close')
+        if step == 'all':
+            do_lift()
+            do_head()
+            do_arm()
+            do_gripper()
+        elif step == 'lift':
+            do_lift()
+        elif step == 'head':
+            do_head()
+        elif step == 'arm':
+            do_arm()
+        elif step == 'gripper':
+            do_gripper()
+        else:
+            raise ValueError(f'未知 step: {step}')
 
         return {
             'id': inp.get('id', f'q1_all_seed{seed}'),
@@ -182,12 +210,12 @@ def main():
         print(f'[ERROR] {args.input_dir} 下没有 q1*.jsonl 输入', file=sys.stderr)
         return 1
     os.makedirs(args.output_dir, exist_ok=True)
-    print(f'[INFO] 输入目录: {args.input_dir}({len(input_files)} 个文件）')
+    print(f'[INFO] 输入目录: {args.input_dir}（{len(input_files)} 个文件）')
     print(f'[INFO] 输出目录: {args.output_dir}')
 
     rclpy.init()
     node = Q1()
-    time.sleep(1.0)          # 等 robot_state_publisher 连接
+    time.sleep(STARTUP_WAIT)  # 等 robot_state_publisher 连接
 
     total = 0
     failed = 0
@@ -216,7 +244,7 @@ def main():
     node.destroy_node()
     rclpy.shutdown()
     print(f'[DONE] 完成 {total} 个测例，失败 {failed} 个，总耗时 {time.time()-t_all:.0f}s')
-    return 0
+    return 0 if failed == 0 else 1
 
 
 if __name__ == '__main__':
