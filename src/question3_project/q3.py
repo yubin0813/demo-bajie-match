@@ -387,8 +387,10 @@ def run_case(node, case, joints, chain, limits, args):
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
     if args.close_third and case_id == 'touch_toy_3':
         print(f'  [GRIP] 已到达目标，夹爪留 {args.finger_gap * 1000:.1f} mm 间距 ...')
-        # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m，则 2 mm 对应约 0.01 rad
-        closed = {n: args.close_value for n in FINGER_JOINTS}
+        # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m；反解出需要的关节角
+        finger_len = 0.1
+        close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * finger_len)))
+        closed = {n: close_angle for n in FINGER_JOINTS}
         node.move_to(with_fingers(q_ref, closed), args.close_sec, args.profile)
         fingers = closed
 
@@ -443,8 +445,7 @@ def main():
     parser.add_argument('--close-sec', type=float, default=1.0)
     parser.add_argument('--finger-gap', type=float, default=0.002,
                         help='第三个玩具闭合后保留的指尖间距（米）')
-    parser.add_argument('--close-value', type=float, default=0.01,
-                        help='对应的手指关节角（默认 0.01 rad ≈ 2 mm 间距）')
+
     args = parser.parse_args()
 
     # 读全部测例；--only 只用于调试单个玩具
