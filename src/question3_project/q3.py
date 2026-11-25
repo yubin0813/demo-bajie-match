@@ -17,6 +17,7 @@ import math
 import os
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 import rclpy
 from rclpy.node import Node
@@ -26,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.abspath(os.path.join(HERE, '..', '..'))
 DEFAULT_INPUT_DIR = os.path.join(BASE_DIR, 'inputs')
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'answers')
+DEFAULT_URDF = os.path.join(BASE_DIR, 'src/question2_project/model/bajie_robot.urdf')
 
 # 复用题二的 FK / 矩阵工具
 J2_PATH = os.path.join(HERE, '..', 'question2_project', 'q2.py')
@@ -78,6 +80,119 @@ def toy_in_base(case):
     return R_tb, t_tb
 
 
+
+def load_limits(path):
+    """从 URDF 读关节限位：{关节名: (lower, upper)}。"""
+    limits = {}
+    for joint in ET.parse(path).getroot().findall('joint'):
+        limit = joint.find('limit')
+        if limit is None:
+            continue
+        lower, upper = limit.get('lower'), limit.get('upper')
+        if lower is None or upper is None:
+            continue
+        limits[joint.get('name')] = (float(lower), float(upper))
+    return limits
+
+
+def norm(v):
+    return math.sqrt(sum(x * x for x in v))
+
+
+def arm_fk(joints, chain, full_state, arm_q):
+    """给定整机状态和 6 个臂关节，返回 (TCP 位置, R)。"""
+    state = dict(full_state)
+    state.update(arm_q)
+    R, t = q2.fk(joints, chain, state)
+    return list(t), R
+
+
+def numeric_jacobian(joints, chain, full_state, q):
+    """3x6 数值雅可比：d(TCP)/dq。"""
+    p0, _ = arm_fk(joints, chain, full_state, q)
+    jac = [[0.0] * 6 for _ in range(3)]
+    eps = 1e-5
+    for k, name in enumerate(ARM_JOINTS):
+        bumped = dict(q)
+        bumped[name] += eps
+        p1, _ = arm_fk(joints, chain, full_state, bumped)
+        for i in range(3):
+            jac[i][k] = (p1[i] - p0[i]) / eps
+    return jac, p0
+
+
+def solve_linear(A, b):
+    """3x3 线性方程组，列主元高斯消元。"""
+    n = len(b)
+    M = [list(A[i]) + [b[i]] for i in range(n)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(M[r][col]))
+        M[col], M[pivot] = M[pivot], M[col]
+        for row in range(col + 1, n):
+            factor = M[row][col] / M[col][col]
+            for k in range(col, n + 1):
+                M[row][k] -= factor * M[col][k]
+    x = [0.0] * n
+    for row in range(n - 1, -1, -1):
+        s = M[row][n] - sum(M[row][k] * x[k] for k in range(row + 1, n))
+        x[row] = s / M[row][row]
+    return x
+
+
+def dls_step(jac, err):
+    """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
+    lam = 1e-4
+    A = [[sum(jac[i][k] * jac[j][k] for k in range(6)) + (lam if i == j else 0.0)
+          for j in range(3)] for i in range(3)]
+    y = solve_linear(A, err)
+    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(6)]
+
+    step = max(abs(v) for v in dq)
+    if step > 0.2:
+        dq = [v * 0.2 / step for v in dq]
+    return dq
+
+
+def make_seeds(init_q):
+    """初始解 + joint1 / joint2 偏置，避免陷入局部极小。"""
+    seeds = [dict(init_q)]
+    for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
+        seed = dict(init_q)
+        seed['joint1'] = j1
+        seeds.append(seed)
+    for j2 in (0.0, 0.8, 1.6):
+        seed = dict(init_q)
+        seed['joint2'] = j2
+        seeds.append(seed)
+    return seeds
+
+
+def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250):
+    """位置 IK，多起点，返回 (q, 位置误差)。"""
+    best = None
+    for seed in seeds:
+        q = {name: seed[name] for name in ARM_JOINTS}
+        for _ in range(iters):
+            jac, p = numeric_jacobian(joints, chain, full_state, q)
+            err = [target[i] - p[i] for i in range(3)]
+            if norm(err) < 1e-4:
+                break
+
+            dq = dls_step(jac, err)
+            for k, name in enumerate(ARM_JOINTS):
+                lo, hi = limits.get(name, (-math.pi, math.pi))
+                q[name] = min(max(q[name] + dq[k], lo), hi)
+
+        p, _ = arm_fk(joints, chain, full_state, q)
+        err = norm([target[i] - p[i] for i in range(3)])
+        travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
+        cost = err + 0.01 * travel
+        if best is None or cost < best[0]:
+            best = (cost, q, err)
+
+    return best[1], best[2]
+
+
 class Q3(Node):
     def __init__(self):
         super().__init__('q3')
@@ -123,6 +238,10 @@ def main():
         print(f'[ERROR] {args.input_dir} 下没有匹配的 q3*.jsonl', file=sys.stderr)
         return 1
 
+    joints = q2.load_joints(DEFAULT_URDF)
+    chain = q2.build_chain(joints)
+    limits = load_limits(DEFAULT_URDF)
+
     if args.dry_run:
         for case in cases:
             _, t_toy_base = toy_in_base(case)
@@ -132,6 +251,14 @@ def main():
                   f'{t_toy_base[2]:.4f}]')
             print(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
                   f'{target[2]:.4f}]  (z_offset={args.z_offset:+.3f})')
+
+            init_state = {n: float(case['joint_state'].get(n, 0.0))
+                          for n in ALL_JOINTS}
+            init_q = {n: init_state[n] for n in ARM_JOINTS}
+            q_goal, err = solve_ik(joints, chain, init_state, target, limits,
+                                   init_q, make_seeds(init_q))
+            print(f'  IK err = {err * 1000:.2f} mm, q = ' +
+                  ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
         return 0
 
     rclpy.init()
