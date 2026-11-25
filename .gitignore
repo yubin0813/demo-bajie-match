@@ -8,3 +8,5 @@ __pycache__/
 /q1_demo_output.jsonl
 /q1_all_seed7
 .test_current.py
+# sim_all.py 的临时工作目录
+/sim_test/

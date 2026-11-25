@@ -1,4 +1,4 @@
-"""模拟比赛现场：seed 0..127 逐个跑题目一脚本并校验（适配 inputs/ + outputs/ 版本）。"""
+"""模拟比赛现场：seed 0..127 逐个跑题目一脚本并校验（适配 inputs/ + 临时输出目录）。"""
 
 import importlib.util
 import json
@@ -11,7 +11,7 @@ HOME = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HOME, 'sim_test')
 IN_DIR = os.path.join(WORK, 'inputs')
 OUT_DIR = os.path.join(WORK, 'outputs')
-SCRIPT = os.path.join(HOME, 'src/question1_project/question1_project/test.py')
+SCRIPT = os.path.join(HOME, 'src/question1_project/question1_project/q1.py')
 NAMES = ['lift_joint', 'pitch_joint', 'joint1', 'joint2', 'joint3',
          'joint4', 'joint5', 'joint6', 'arm_finger_joint1', 'arm_finger_joint2']
 LIMITS = {
