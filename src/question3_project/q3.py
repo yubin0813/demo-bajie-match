@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import time
+import threading
 import xml.etree.ElementTree as ET
 
 import rclpy
@@ -65,6 +66,32 @@ IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
 IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
 IK_LIFT_WEIGHT = 2.0      # 升降 1 米折算成多少弧度的行程
 FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
+
+
+def _tee_stderr(path):
+    """在文件描述符层面复制 stderr，ROS logger 的输出也能写进日志文件。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    log_file = open(path, 'w', encoding='utf-8', buffering=1)
+
+    original_fd = os.dup(2)
+    read_fd, write_fd = os.pipe()
+    os.dup2(write_fd, 2)
+    os.close(write_fd)
+
+    def pump():
+        while True:
+            try:
+                data = os.read(read_fd, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            os.write(original_fd, data)
+            log_file.write(data.decode('utf-8', 'replace'))
+            log_file.flush()
+
+    threading.Thread(target=pump, daemon=True).start()
+    return log_file
 
 
 def quintic(s):
@@ -502,6 +529,8 @@ def main():
     parser.add_argument('--move-tol', type=float, default=0.10,
                         help='轨迹走完后允许的 TCP 误差；超过则跳过伺服')
 
+    parser.add_argument('--log-file', default=os.path.join(BASE_DIR, 'assets', 'q3_run.log'),
+                        help='运行日志路径；传空字符串则不写文件')
     parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
                         help='等 /joint_states 的超时（秒）')
     parser.add_argument('--close-on', default='soft_toy',
@@ -548,6 +577,11 @@ def main():
         return 0
 
     # 真正执行：初始化节点，逐个测例“复位 -> IK -> 轨迹 -> 伺服 -> 写答案”
+    # 日志同时写终端和文件，失败的 traceback/ERROR 也会落盘
+    log_handle = None
+    if not args.dry_run and args.log_file:
+        log_handle = _tee_stderr(args.log_file)
+
     # 先清空旧答案：本次如果全部失败，不能留下上一次的成功结果
     os.makedirs(args.output_dir, exist_ok=True)
     out_path = os.path.join(args.output_dir, 'q3_demo_output.jsonl')
@@ -578,6 +612,9 @@ def main():
         LOGGER.info(f'[DONE] {len(answers)} 个测例 -> {out_path}')
 
     LOGGER.info(f'[DONE] 完成 {len(answers)} 个，失败 {failed} 个')
+    if log_handle is not None:
+        log_handle.flush()
+        time.sleep(0.1)   # 等 tee 线程把最后几行写完
     return 0 if failed == 0 else 1
 
 
