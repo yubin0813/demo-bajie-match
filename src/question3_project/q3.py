@@ -172,15 +172,16 @@ def arm_fk(joints, chain, full_state, arm_q):
     return list(t), R
 
 
-def numeric_jacobian(joints, chain, full_state, q):
-    """3x8 数值雅可比：d(TCP)/dq（升降、俯仰、6 个臂关节）。"""
+def numeric_jacobian(joints, chain, full_state, q, active=None):
+    """3xN 数值雅可比：d(TCP)/dq，active 指定参与优化的关节。"""
+    active = active or IK_JOINTS
     # 当前 TCP 位置作为基准
     p0, _ = arm_fk(joints, chain, full_state, q)
-    jac = [[0.0] * len(IK_JOINTS) for _ in range(3)]
+    jac = [[0.0] * len(active) for _ in range(3)]
     eps = IK_EPS
 
     # 第 k 列 = TCP 对第 k 个关节的偏导
-    for k, name in enumerate(IK_JOINTS):
+    for k, name in enumerate(active):
         bumped = dict(q)
         bumped[name] += eps
         p1, _ = arm_fk(joints, chain, full_state, bumped)
@@ -216,12 +217,12 @@ def dls_step(jac, err):
     """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
     # 阻尼项：J 接近奇异时抑制 dq 爆炸
     lam = IK_DAMPING
-    A = [[sum(jac[i][k] * jac[j][k] for k in range(len(IK_JOINTS)))
+    A = [[sum(jac[i][k] * jac[j][k] for k in range(len(jac[0])))
           + (lam if i == j else 0.0) for j in range(3)] for i in range(3)]
 
     # 先解 (J J^T + λI) y = e，再 dq = J^T y
     y = solve_linear(A, err)
-    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(len(IK_JOINTS))]
+    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(len(jac[0]))]
 
     # 单步限幅，避免一次转动过大
     step = max(abs(v) for v in dq)
@@ -257,21 +258,24 @@ def make_seeds(init_q):
 
 
 def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250,
-             lift_weight=IK_LIFT_WEIGHT, pitch_weight=IK_PITCH_WEIGHT):
-    """位置 IK，多起点，返回 (q, 位置误差)。"""
+             lift_weight=IK_LIFT_WEIGHT, pitch_weight=IK_PITCH_WEIGHT, fixed=None):
+    """位置 IK，多起点，返回 (q, 位置误差)。fixed 中的关节保持不动。"""
+    fixed = fixed or {}
+    active = [name for name in IK_JOINTS if name not in fixed]
     best = None
     for seed in seeds:
         q = {name: seed[name] for name in IK_JOINTS}
+        q.update(fixed)
 
         # 从该起点迭代：算误差 -> 求 dq -> 限位更新
         for _ in range(iters):
-            jac, p = numeric_jacobian(joints, chain, full_state, q)
+            jac, p = numeric_jacobian(joints, chain, full_state, q, active)
             err = [target[i] - p[i] for i in range(3)]
             if norm(err) < 1e-4:
                 break
 
             dq = dls_step(jac, err)
-            for k, name in enumerate(IK_JOINTS):
+            for k, name in enumerate(active):
                 lo, hi = limits.get(name, (-math.pi, math.pi))
                 q[name] = min(max(q[name] + dq[k], lo), hi)
 
@@ -358,9 +362,11 @@ def with_fingers(joint_q, fingers):
     return target
 
 
-def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
+def servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed=None):
     """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
     # 仿照“积分控制”：每轮把 dq 累加到 q_ref，直到实际 TCP 足够接近目标
+    fixed = fixed or {}
+    active = [name for name in IK_JOINTS if name not in fixed]
     q_start = dict(q_ref)
     prev_dist = None
 
@@ -369,7 +375,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         actual_q = {n: actual[n] for n in IK_JOINTS}
 
         # 用实际关节角算当前 TCP，误差才是“真实误差”
-        jac, p = numeric_jacobian(joints, chain, actual, actual_q)
+        jac, p = numeric_jacobian(joints, chain, actual, actual_q, active)
         err = [target[i] - p[i] for i in range(3)]
         dist = norm(err)
         LOGGER.info(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
@@ -383,7 +389,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         prev_dist = dist
 
         dq = dls_step(jac, err)
-        for k, name in enumerate(IK_JOINTS):
+        for k, name in enumerate(active):
             lo, hi = limits.get(name, (-math.pi, math.pi))
             # 相对初始解的偏移限幅：允许补偿静差，但不允许一路累加到失控
             lo = max(lo, q_start[name] - args.servo_max_offset)
@@ -418,12 +424,13 @@ def run_case(node, case, joints, chain, limits, args):
     target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
     LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
-    # 4) 位置 IK
+    # 4) 位置 IK；--lift 指定时把升降固定在给定高度
+    fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
     init_q = {n: init_state[n] for n in IK_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                            init_q, make_seeds(init_q),
                            lift_weight=args.lift_weight,
-                           pitch_weight=args.pitch_weight)
+                           pitch_weight=args.pitch_weight, fixed=fixed)
     LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
 
@@ -433,7 +440,7 @@ def run_case(node, case, joints, chain, limits, args):
 
     # 6) 闭环修正：仿真控制器有静差，纯 IK 到不了
     q_ref = dict(q_goal)
-    servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
+    servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed)
 
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
     close_match = (case.get('name') == args.close_on or case_id == args.close_on)
@@ -495,6 +502,8 @@ def main():
     parser.add_argument('--servo-max-offset', type=float, default=0.35,
                         help='q_ref 相对 IK 解的最大偏移（弧度），防止积分饱和')
     parser.add_argument('--tol', type=float, default=0.005)
+    parser.add_argument('--lift', type=float, default=None,
+                        help='固定升降高度（米）；不给则让 IK 自己决定')
     parser.add_argument('--lift-weight', type=float, default=IK_LIFT_WEIGHT,
                         help='升降行程权重；设为 0 让 IK 自由使用升降台')
     parser.add_argument('--pitch-weight', type=float, default=IK_PITCH_WEIGHT)
@@ -537,10 +546,11 @@ def main():
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
             init_q = {n: init_state[n] for n in IK_JOINTS}
+            fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                                    init_q, make_seeds(init_q),
-                           lift_weight=args.lift_weight,
-                           pitch_weight=args.pitch_weight)
+                                   lift_weight=args.lift_weight,
+                                   pitch_weight=args.pitch_weight, fixed=fixed)
             LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
                   ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
         return 0
