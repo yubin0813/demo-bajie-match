@@ -13,6 +13,12 @@
 | 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ✅ 已完成（答案已生成） |
 | 运行环境 | ROS 2 Humble，`ROS_DOMAIN_ID=8` |
 
+### 1.1 功能与创新点
+
+- **题一**：按题面顺序驱动升降、头部、六轴机械臂和夹爪，逐步记录 5 个关键帧和最终关节状态；launch 启动时先发 2 秒零位，RViz 立刻显示完整模型。
+- **题二**：只用 Python 标准库实现 URDF 解析、正运动学、旋转矩阵/四元数互转和坐标系变换，附带 17 项自检，结果与官方示例逐位一致。
+- **题三**：数值 IK + 闭环伺服。先抬升降再动机械臂，默认固定 `joint6`、升降 0.10 m；支持按测例覆盖参数；第三个玩具到位后夹爪保留 2 mm 间距；运行日志自动落盘。
+
 ## 二、目录结构
 
 ```text
@@ -22,17 +28,20 @@
 ├── src/
 │   ├── question1_project/          # 题一：rclpy 节点 + launch/rviz
 │   │   ├── launch/display_fixed.launch.py
+│   │   ├── launch/zero_joints.py   # 启动时发零位，先显示完整模型
 │   │   ├── rviz/display_fixed.rviz
 │   │   └── question1_project/q1.py
-│   └── question2_project/          # 题二：纯 Python，无 ROS 依赖
-│       ├── q2.py                   # 核心 + 批量入口
-│       ├── check_q2.py             # 自检
-│       └── model/bajie_robot.urdf  # 官方模型展开文件
-├── inputs/                         # 官方测例（q1 / q2）
+│   ├── question2_project/          # 题二：纯 Python，无 ROS 依赖
+│   │   ├── q2.py                   # 核心 + 批量入口
+│   │   ├── check_q2.py             # 自检
+│   │   └── model/bajie_robot.urdf  # 官方模型展开文件
+│   └── question3_project/          # 题三：Isaac Sim 触碰玩具
+│       └── q3.py                   # 目标点 + IK + 轨迹 + 闭环 + 答案
+├── inputs/                         # 官方测例（q1 / q2 / q3）
 ├── answers/                        # 逐测例作答结果（真实运行生成）
-├── assets/                         # 各题完整终端日志
-├── docs/                           # 补充文档
-└── video/                          # 演示视频（题一、题三）
+├── assets/                         # 各题终端日志与其他素材
+├── docs/                           # Q2/Q3 运行说明、变量表
+└── video/                          # q1.mp4（RViz）、q3.mp4（Isaac Sim）
 ```
 
 ## 三、环境与依赖
@@ -263,6 +272,28 @@ python3 src/question3_project/q3.py --only touch_toy_1
 
 其中 `final_joint_state` 取的是触碰完成时 `/joint_states` 的**实际值**，不是指令值。
 
+### 6.4 默认参数与按测例覆盖
+
+默认行为：
+
+| 项 | 默认值 |
+|:--|:--|
+| 升降高度 | 0.10 m（固定，不参与 IK） |
+| `joint6` | 固定 0 |
+| 触碰点 | 玩具中心 + 0.03 m |
+| 升降先行 | 开（先抬升降，再动机械臂） |
+| 伺服收敛 | 5 mm |
+| 第三玩具夹爪 | 留 2 mm |
+
+单独调整某个玩具：
+
+```bash
+python3 src/question3_project/q3.py \
+    --case-params '{"touch_toy_1": {"lift": 0.05, "z_offset": 0.03}}'
+```
+
+完整参数说明见 [`docs/Q3运行说明.md`](docs/Q3运行说明.md)。
+
 ## 七、材料说明
 
 | 目录 | 内容 |
@@ -271,7 +302,14 @@ python3 src/question3_project/q3.py --only touch_toy_1
 | `answers/` | 逐个测例的作答结果，由程序真实运行生成 |
 | `assets/` | 各题完整终端 `.log` |
 | `docs/` | 运行说明、变量表、核心公式 |
-| `video/` | 题一 RViz 演示、题三 Isaac Sim 触碰演示（单文件 ≤ 30 MB） |
+| `video/` | 见下方视频清单（单文件 ≤ 30 MB） |
+
+视频清单：
+
+| 文件 | 题目 | 内容 | 规格 |
+|:--|:--|:--|:--|
+| `video/q1.mp4` | 题一 | RViz 关节分步驱动 | 1920×1080，H.264，7.7 MB |
+| `video/q3.mp4` | 题三 | Isaac Sim 触碰三个玩具 | 1280×720，H.264，7.1 MB |
 
 ## 八、复现步骤
 
@@ -280,14 +318,16 @@ python3 src/question3_project/q3.py --only touch_toy_1
 3. 题一：按第 4.1 节启动 RViz 与驱动脚本，检查 `answers/q1_demo_output.jsonl`。
 4. 题一回归（可选）：`python3 sim_all.py`。
 5. 题二自检（可选）：`python3 src/question2_project/check_q2.py`。
-6. 题三：按第 6 节启动 Isaac Sim 与 Bridge 后运行。
+6. 题三：按第 6 节启动 Isaac Sim 与 Bridge 后运行；默认升降 0.10 m，可用 `--case-params` 单独调整。
+7. 视频：题一 `video/q1.mp4`、题三 `video/q3.mp4`，对应关系见第 7 节。
 
 ## 九、已知限制
 
 - 题三答案需在 Isaac Sim + ROS 2 Bridge 环境下生成，仓库中的 `answers/q3_demo_output.jsonl` 为实跑结果。
 - 题一 RViz 演示依赖官方 `bajie_robot` 包；本仓库已附带修正后的 launch 与 rviz 配置。
 - 题二的 `model/bajie_robot.urdf` 由官方 xacro 展开得到，未改动任何 `origin`；生成命令见 `docs/Q2运行说明.md`。
-- 题一视频、题三视频待录制并放入 `video/`。
+- 题一、题三视频已录制并放入 `video/`；题三视频录制时 Isaac Sim 会降帧，建议按第 6 节放慢参数。
+- 题三依赖 Isaac Sim 场景和 ROS 2 Bridge，无法在没有仿真的环境中复现。
 
 ## 十、参考
 
