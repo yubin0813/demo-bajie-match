@@ -343,15 +343,30 @@ def run_case(node, case, joints, chain, limits, args):
         node.spin_once(0.05)
 
     actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
-    _, t_link = q2.fk(joints, chain, actual)
-    _, t_toy_base = toy_in_base(case)
+
+    R_link, t_link = q2.fk(joints, chain, actual)
+    R_inv, t_inv = q2.invert(R_link, t_link)
+
+    R_toy_base, t_toy_base = toy_in_base(case)
+    R_toy_link = q2.mat_mul(R_inv, R_toy_base)
+    t_toy_link = [t_inv[i] + q2.mat_vec(R_inv, t_toy_base)[i] for i in range(3)]
+
+    answer = {
+        'id': case_id,
+        'final_joint_state': {n: round(actual[n], 6) + 0.0 for n in ALL_JOINTS},
+        'objects_link_in_base_footprint': q2.pose_dict(R_link, t_link),
+        'scene_object_in_objects_link': q2.pose_dict(R_toy_link, t_toy_link),
+    }
+
     dist = norm([t_link[i] - t_toy_base[i] for i in range(3)])
     print(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
+    return answer
 
 
 def main():
     parser = argparse.ArgumentParser(description='八界杯初赛 题目三：Isaac Sim 触碰玩具')
     parser.add_argument('--input-dir', default=DEFAULT_INPUT_DIR)
+    parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
     parser.add_argument('--only', default=None)
     parser.add_argument('--z-offset', type=float, default=0.03)
     parser.add_argument('--dry-run', action='store_true')
@@ -399,19 +414,31 @@ def main():
 
     rclpy.init()
     node = Q3()
+    answers = []
     failed = 0
     try:
         for case in cases:
             try:
-                run_case(node, case, joints, chain, limits, args)
+                answer = run_case(node, case, joints, chain, limits, args)
             except Exception as exc:
                 failed += 1
                 print(f'[ERROR] {case.get("id")}: {exc!r}', file=sys.stderr)
+                continue
+            if answer:
+                answers.append(answer)
     finally:
         node.destroy_node()
         rclpy.shutdown()
 
-    print(f'[DONE] 失败 {failed} 个')
+    if answers:
+        os.makedirs(args.output_dir, exist_ok=True)
+        out_path = os.path.join(args.output_dir, 'q3_demo_output.jsonl')
+        with open(out_path, 'w') as fout:
+            for answer in answers:
+                fout.write(json.dumps(answer) + '\n')
+        print(f'[DONE] {len(answers)} 个测例 -> {out_path}')
+
+    print(f'[DONE] 完成 {len(answers)} 个，失败 {failed} 个')
     return 0 if failed == 0 else 1
 
 
