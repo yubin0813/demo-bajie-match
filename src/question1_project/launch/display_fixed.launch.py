@@ -19,6 +19,7 @@ from ament_index_python.packages import (PackageNotFoundError,
                                           get_package_share_directory)
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -35,6 +36,7 @@ def generate_launch_description():
     rviz_config = os.path.normpath(os.path.join(here, '..', 'rviz', 'display_fixed.rviz'))
 
     use_sim_time = LaunchConfiguration('use_sim_time')
+    use_jsp = LaunchConfiguration('use_joint_state_publisher')
 
     # xacro 会往 stderr 打一条 load_yaml 弃用警告，launch 默认会因此报错，这里降级为 warn
     robot_description = ParameterValue(
@@ -52,6 +54,17 @@ def generate_launch_description():
                      'robot_description': robot_description}],
     )
 
+    # 可选：没有题一脚本时，用 joint_state_publisher 发零位，方便单独预览完整模型。
+    # 录视频/跑题一时保持 false，避免和 q1.py 抢 /joint_states。
+    jsp_node = Node(
+        package='joint_state_publisher',
+        executable='joint_state_publisher',
+        name='joint_state_publisher',
+        output='screen',
+        condition=IfCondition(use_jsp),
+        parameters=[{'use_sim_time': use_sim_time}],
+    )
+
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
@@ -64,6 +77,9 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description='Use simulation clock if true'),
+        DeclareLaunchArgument('use_joint_state_publisher', default_value='false',
+                              description='没有 q1.py 时发零位，便于单独预览'),
         robot_state_node,
+        jsp_node,
         rviz_node,
     ])
