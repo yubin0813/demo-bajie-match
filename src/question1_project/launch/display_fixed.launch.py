@@ -14,11 +14,12 @@
 """
 
 import os
+import sys
 
 from ament_index_python.packages import (PackageNotFoundError,
                                           get_package_share_directory)
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
@@ -37,6 +38,14 @@ def generate_launch_description():
 
     use_sim_time = LaunchConfiguration('use_sim_time')
     use_jsp = LaunchConfiguration('use_joint_state_publisher')
+    publish_zero = LaunchConfiguration('publish_zero_joints')
+
+    # 启动时先发 2 秒零位，让 RViz 立刻显示完整模型；随后自动退出
+    zero_joints = ExecuteProcess(
+        cmd=[sys.executable, os.path.join(here, 'zero_joints.py')],
+        output='screen',
+        condition=IfCondition(publish_zero),
+    )
 
     # xacro 会往 stderr 打一条 load_yaml 弃用警告，launch 默认会因此报错，这里降级为 warn
     robot_description = ParameterValue(
@@ -78,8 +87,11 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description='Use simulation clock if true'),
         DeclareLaunchArgument('use_joint_state_publisher', default_value='false',
-                              description='没有 q1.py 时发零位，便于单独预览'),
+                              description='没有 q1.py 时持续发零位'),
+        DeclareLaunchArgument('publish_zero_joints', default_value='true',
+                              description='启动时发 2 秒零位，先显示完整模型'),
         robot_state_node,
+        zero_joints,
         jsp_node,
         rviz_node,
     ])
