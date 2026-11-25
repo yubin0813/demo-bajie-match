@@ -44,13 +44,13 @@ LIFT_JOINT = 'lift_joint'
 PITCH_JOINT = 'pitch_joint'
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 FINGER_JOINTS = ['arm_finger_joint1', 'arm_finger_joint2']
-# 位置 IK 的自由度：升降 + 6 个臂关节。
-# pitch_joint 是头部俯仰（lift_link -> head_pitch_link），不在手臂链上，
-# 对 TCP 位置没有影响，不能放进位置 IK。
-IK_JOINTS = [LIFT_JOINT] + ARM_JOINTS
-# 控制消息要发全部 10 个关节（含 pitch 和夹爪）
-CONTROL_JOINTS = [LIFT_JOINT, PITCH_JOINT] + ARM_JOINTS + FINGER_JOINTS
-ALL_JOINTS = CONTROL_JOINTS
+# 位置 IK 只用 6 个臂关节。
+# lift_joint / pitch_joint 不参与：升降会把手腕折进结构，pitch 是头部关节。
+IK_JOINTS = ARM_JOINTS
+# 控制消息只发 6 臂 + 2 手指，不动升降和头部
+CONTROL_JOINTS = ARM_JOINTS + FINGER_JOINTS
+# 读取/写答案仍用完整的 10 个关节
+ALL_JOINTS = [LIFT_JOINT, PITCH_JOINT] + CONTROL_JOINTS
 
 # 控制频率：50 Hz，即每 20 ms 发一帧关节目标
 LOGGER = rclpy.logging.get_logger('q3')
@@ -63,7 +63,6 @@ IK_EPS = 1e-5             # 数值雅可比差分步长（弧度）
 IK_DAMPING = 1e-4         # 阻尼最小二乘的 λ²
 IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
 IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
-IK_LIFT_WEIGHT = 2.0      # 升降 1 米折算成多少弧度的行程
 FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
 
 
@@ -238,12 +237,6 @@ def make_seeds(init_q):
     """初始解 + 升降/俯仰/joint1/joint2 偏置，避免陷入局部极小。"""
     seeds = [dict(init_q)]
 
-    # 升降台：多给几个高度，让 IK 自己决定要不要用
-    for lift in (0.10, 0.20, 0.30):
-        seed = dict(init_q)
-        seed[LIFT_JOINT] = lift
-        seeds.append(seed)
-
     # joint1 是“绕臂轴转”，多给几个相差较大的起点，覆盖不同解分支
     for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
         seed = dict(init_q)
@@ -256,33 +249,28 @@ def make_seeds(init_q):
     return seeds
 
 
-def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250,
-             lift_weight=IK_LIFT_WEIGHT, fixed=None):
-    """位置 IK，多起点，返回 (q, 位置误差)。fixed 中的关节保持不动。"""
-    fixed = fixed or {}
-    active = [name for name in IK_JOINTS if name not in fixed]
+def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250):
+    """位置 IK，多起点，返回 (q, 位置误差)。"""
     best = None
     for seed in seeds:
         q = {name: seed[name] for name in IK_JOINTS}
-        q.update(fixed)
 
         # 从该起点迭代：算误差 -> 求 dq -> 限位更新
         for _ in range(iters):
-            jac, p = numeric_jacobian(joints, chain, full_state, q, active)
+            jac, p = numeric_jacobian(joints, chain, full_state, q)
             err = [target[i] - p[i] for i in range(3)]
             if norm(err) < 1e-4:
                 break
 
             dq = dls_step(jac, err)
-            for k, name in enumerate(active):
+            for k, name in enumerate(IK_JOINTS):
                 lo, hi = limits.get(name, (-math.pi, math.pi))
                 q[name] = min(max(q[name] + dq[k], lo), hi)
 
         # 该起点的最终误差；再加一点“关节行程”权重，避免舍近求远
         p, _ = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
-        travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
-        travel += lift_weight * abs(q[LIFT_JOINT] - init_q[LIFT_JOINT])
+        travel = sum(abs(q[n] - init_q[n]) for n in IK_JOINTS)
         cost = err + IK_TRAVEL_WEIGHT * travel
         if best is None or cost < best[0]:
             best = (cost, q, err)
@@ -353,19 +341,16 @@ class Q3(Node):
         return False
 
 
-def with_fingers(joint_q, fingers, pitch=0.0):
-    """拼一条完整控制消息：升降 + 俯仰 + 6 臂 + 2 手指。"""
+def with_fingers(joint_q, fingers):
+    """拼一条控制消息：6 臂 + 2 手指。"""
     target = {n: joint_q[n] for n in IK_JOINTS}
-    target[PITCH_JOINT] = float(pitch)
     target.update(fingers)
     return target
 
 
-def servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed=None):
+def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
     """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
     # 仿照“积分控制”：每轮把 dq 累加到 q_ref，直到实际 TCP 足够接近目标
-    fixed = fixed or {}
-    active = [name for name in IK_JOINTS if name not in fixed]
     q_start = dict(q_ref)
     prev_dist = None
 
@@ -374,7 +359,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed=No
         actual_q = {n: actual[n] for n in IK_JOINTS}
 
         # 用实际关节角算当前 TCP，误差才是“真实误差”
-        jac, p = numeric_jacobian(joints, chain, actual, actual_q, active)
+        jac, p = numeric_jacobian(joints, chain, actual, actual_q)
         err = [target[i] - p[i] for i in range(3)]
         dist = norm(err)
         LOGGER.info(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
@@ -388,14 +373,14 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed=No
         prev_dist = dist
 
         dq = dls_step(jac, err)
-        for k, name in enumerate(active):
+        for k, name in enumerate(IK_JOINTS):
             lo, hi = limits.get(name, (-math.pi, math.pi))
             # 相对初始解的偏移限幅：允许补偿静差，但不允许一路累加到失控
             lo = max(lo, q_start[name] - args.servo_max_offset)
             hi = min(hi, q_start[name] + args.servo_max_offset)
             q_ref[name] = min(max(q_ref[name] + gain * dq[k], lo), hi)
 
-        node.move_to(with_fingers(q_ref, fingers, init_state[PITCH_JOINT]), args.servo_sec, args.profile)
+        node.move_to(with_fingers(q_ref, fingers), args.servo_sec, args.profile)
 
         deadline = time.time() + 0.2
         while time.time() < deadline:
@@ -414,7 +399,7 @@ def run_case(node, case, joints, chain, limits, args):
         raise RuntimeError('没有收到 /joint_states')
 
     # 2) 回到输入给的初始关节角
-    init_target = with_fingers(init_state, fingers, init_state[PITCH_JOINT])
+    init_target = with_fingers(init_state, fingers)
     node.move_to(init_target, args.reset_sec, args.profile)
     node.wait_until(init_target, timeout=args.settle_sec)
 
@@ -423,18 +408,16 @@ def run_case(node, case, joints, chain, limits, args):
     target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
     LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
-    # 4) 位置 IK；--lift 指定时把升降固定在给定高度
-    fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
+    # 4) 位置 IK（只用 6 个臂关节）
     init_q = {n: init_state[n] for n in IK_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                           init_q, make_seeds(init_q),
-                           lift_weight=args.lift_weight, fixed=fixed)
+                           init_q, make_seeds(init_q))
     LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
 
     # 5) 发布轨迹，走到 IK 解
-    node.move_to(with_fingers(q_goal, fingers, init_state[PITCH_JOINT]), args.move_sec, args.profile)
-    node.wait_until(with_fingers(q_goal, fingers, init_state[PITCH_JOINT]), timeout=args.settle_sec)
+    node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
+    node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
 
     # 6) 闭环修正前先检查轨迹是否真的走到了；没到就跳过，避免硬推
     actual_move = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
@@ -446,7 +429,7 @@ def run_case(node, case, joints, chain, limits, args):
                     f'跳过伺服修正以免推挤机器人')
     else:
         q_ref = dict(q_goal)
-        servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed)
+        servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
 
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
     close_match = (case.get('name') == args.close_on or case_id == args.close_on)
@@ -455,7 +438,7 @@ def run_case(node, case, joints, chain, limits, args):
         # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m；反解出需要的关节角
         close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * FINGER_LENGTH)))
         closed = {n: close_angle for n in FINGER_JOINTS}
-        node.move_to(with_fingers(q_ref, closed, init_state[PITCH_JOINT]), args.close_sec, args.profile)
+        node.move_to(with_fingers(q_ref, closed), args.close_sec, args.profile)
         fingers = closed
 
     # 7) 保持 1.5 秒，让机械臂稳定
@@ -510,10 +493,6 @@ def main():
     parser.add_argument('--tol', type=float, default=0.005)
     parser.add_argument('--move-tol', type=float, default=0.10,
                         help='轨迹走完后允许的 TCP 误差；超过则跳过伺服')
-    parser.add_argument('--lift', type=float, default=None,
-                        help='固定升降高度（米）；不给则让 IK 自己决定')
-    parser.add_argument('--lift-weight', type=float, default=IK_LIFT_WEIGHT,
-                        help='升降行程权重；设为 0 让 IK 自由使用升降台')
 
     parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
                         help='等 /joint_states 的超时（秒）')
@@ -554,10 +533,8 @@ def main():
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
             init_q = {n: init_state[n] for n in IK_JOINTS}
-            fixed = {LIFT_JOINT: args.lift} if args.lift is not None else {}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                                   init_q, make_seeds(init_q),
-                                   lift_weight=args.lift_weight, fixed=fixed)
+                                   init_q, make_seeds(init_q))
             LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
                   ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
         return 0
