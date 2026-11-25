@@ -25,6 +25,7 @@ import time
 import xml.etree.ElementTree as ET
 
 import rclpy
+import rclpy.logging
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 
@@ -44,6 +45,8 @@ FINGER_JOINTS = ['arm_finger_joint1', 'arm_finger_joint2']
 ALL_JOINTS = ['lift_joint', 'pitch_joint'] + ARM_JOINTS + FINGER_JOINTS
 
 # 控制频率：50 Hz，即每 20 ms 发一帧关节目标
+LOGGER = rclpy.logging.get_logger('q3')
+
 HZ = 50.0
 
 # 数值参数（集中在此，避免散落在函数里）
@@ -106,8 +109,7 @@ def load_cases(input_dir):
                 try:
                     cases.append(json.loads(line))
                 except json.JSONDecodeError as exc:
-                    print(f'[WARN] 跳过坏行 {path}:{lineno}: {exc}',
-                          file=sys.stderr)
+                    LOGGER.warn(f'[WARN] 跳过坏行 {path}:{lineno}: {exc}')
     return cases
 
 
@@ -348,7 +350,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         jac, p = numeric_jacobian(joints, chain, actual, actual_arm)
         err = [target[i] - p[i] for i in range(3)]
         dist = norm(err)
-        print(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
+        LOGGER.info(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
         if dist < args.tol:
             break
 
@@ -370,7 +372,7 @@ def run_case(node, case, joints, chain, limits, args):
     init_state = {n: float(case['joint_state'].get(n, 0.0)) for n in ALL_JOINTS}
     fingers = {n: init_state[n] for n in FINGER_JOINTS}
 
-    print(f'[CASE] {case_id} ({case.get("name", "")})')
+    LOGGER.info(f'[CASE] {case_id} ({case.get("name", "")})')
 
     # 1) 等仿真状态
     if not node.wait_state(args.state_timeout):
@@ -384,13 +386,13 @@ def run_case(node, case, joints, chain, limits, args):
     # 3) 目标点 = 玩具中心在底盘系下的位置 + 抬高量
     _, toy_base = toy_in_base(case)
     target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
-    print(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
+    LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
     # 4) 位置 IK
     init_q = {n: init_state[n] for n in ARM_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                            init_q, make_seeds(init_q))
-    print(f'  IK err = {err * 1000:.2f} mm, q = ' +
+    LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
 
     # 5) 发布轨迹，走到 IK 解
@@ -404,7 +406,7 @@ def run_case(node, case, joints, chain, limits, args):
     # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
     close_match = (case.get('name') == args.close_on or case_id == args.close_on)
     if args.close_third and close_match:
-        print(f'  [GRIP] 已到达目标，夹爪留 {args.finger_gap * 1000:.1f} mm 间距 ...')
+        LOGGER.info(f'  [GRIP] 已到达目标，夹爪留 {args.finger_gap * 1000:.1f} mm 间距 ...')
         # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m；反解出需要的关节角
         close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * FINGER_LENGTH)))
         closed = {n: close_angle for n in FINGER_JOINTS}
@@ -436,9 +438,9 @@ def run_case(node, case, joints, chain, limits, args):
 
     dist = norm([t_link[i] - t_toy_base[i] for i in range(3)])
     dist_target = norm([t_link[i] - target[i] for i in range(3)])
-    print(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
+    LOGGER.info(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
     if dist_target > 2.0 * args.tol:
-        print(f'[WARN] TCP 未收敛，离目标 {dist_target * 1000:.1f} mm', file=sys.stderr)
+        LOGGER.warn(f'[WARN] TCP 未收敛，离目标 {dist_target * 1000:.1f} mm')
     return answer
 
 
@@ -477,7 +479,7 @@ def main():
     if args.only:
         cases = [c for c in cases if c.get('id') == args.only]
     if not cases:
-        print(f'[ERROR] {args.input_dir} 下没有匹配的 q3*.jsonl', file=sys.stderr)
+        LOGGER.error(f'[ERROR] {args.input_dir} 下没有匹配的 q3*.jsonl')
         return 1
 
     joints = q2.load_joints(DEFAULT_URDF)
@@ -489,10 +491,10 @@ def main():
         for case in cases:
             _, t_toy_base = toy_in_base(case)
             target = [t_toy_base[0], t_toy_base[1], t_toy_base[2] + args.z_offset]
-            print(f'[CASE] {case["id"]} ({case.get("name", "")})')
-            print(f'  toy(base)    = [{t_toy_base[0]:.4f}, {t_toy_base[1]:.4f}, '
+            LOGGER.info(f'[CASE] {case["id"]} ({case.get("name", "")})')
+            LOGGER.info(f'  toy(base)    = [{t_toy_base[0]:.4f}, {t_toy_base[1]:.4f}, '
                   f'{t_toy_base[2]:.4f}]')
-            print(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
+            LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
                   f'{target[2]:.4f}]  (z_offset={args.z_offset:+.3f})')
 
             init_state = {n: float(case['joint_state'].get(n, 0.0))
@@ -500,7 +502,7 @@ def main():
             init_q = {n: init_state[n] for n in ARM_JOINTS}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                                    init_q, make_seeds(init_q))
-            print(f'  IK err = {err * 1000:.2f} mm, q = ' +
+            LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
                   ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
         return 0
 
@@ -515,7 +517,7 @@ def main():
                 answer = run_case(node, case, joints, chain, limits, args)
             except Exception as exc:
                 failed += 1
-                print(f'[ERROR] {case.get("id")}: {exc!r}', file=sys.stderr)
+                LOGGER.error(f'[ERROR] {case.get("id")}: {exc!r}')
                 continue
             if answer:
                 answers.append(answer)
@@ -529,9 +531,9 @@ def main():
         with open(out_path, 'w') as fout:
             for answer in answers:
                 fout.write(json.dumps(answer) + '\n')
-        print(f'[DONE] {len(answers)} 个测例 -> {out_path}')
+        LOGGER.info(f'[DONE] {len(answers)} 个测例 -> {out_path}')
 
-    print(f'[DONE] 完成 {len(answers)} 个，失败 {failed} 个')
+    LOGGER.info(f'[DONE] 完成 {len(answers)} 个，失败 {failed} 个')
     return 0 if failed == 0 else 1
 
 
