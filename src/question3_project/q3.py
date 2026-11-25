@@ -476,7 +476,18 @@ def run_case(node, case, joints, chain, limits, args):
     LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
 
-    # 5) 发布轨迹，走到 IK 解
+    # 5) 需要抬升降时，先把升降单独走到位，再动机械臂
+    if args.lift_first:
+        actual_lift = node.state.get(LIFT_JOINT, 0.0)
+        if abs(q_goal[LIFT_JOINT] - actual_lift) > 0.005:
+            lift_only = {n: node.state.get(n, 0.0) for n in IK_JOINTS}
+            lift_only[LIFT_JOINT] = q_goal[LIFT_JOINT]
+            LOGGER.info(f'  [LIFT] 先把升降从 {actual_lift:.3f} 抬到 '
+                        f'{q_goal[LIFT_JOINT]:.3f} ...')
+            node.move_to(with_fingers(lift_only, fingers), args.lift_sec, args.profile)
+            node.wait_until(with_fingers(lift_only, fingers), timeout=args.settle_sec)
+
+    # 6) 发布机械臂轨迹，走到 IK 解
     node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
     node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
 
@@ -541,6 +552,11 @@ def main():
     parser.add_argument('--z-offset', type=float, default=0.03)
     parser.add_argument('--lift', type=float, default=None,
                         help='固定升降高度（米）；不给则让 IK 自己决定')
+    parser.add_argument('--lift-first', dest='lift_first', action='store_true',
+                        default=True, help='先抬升降，再动机械臂（默认开）')
+    parser.add_argument('--no-lift-first', dest='lift_first', action='store_false')
+    parser.add_argument('--lift-sec', type=float, default=3.0,
+                        help='单独抬升降的时长（秒）')
     parser.add_argument('--case-params', default=None,
                         help='按测例覆盖参数（JSON 字符串或文件），'
                              '如 {"touch_toy_1": {"lift": 0.1, "z_offset": 0.03}}')
