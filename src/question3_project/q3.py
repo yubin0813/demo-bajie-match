@@ -384,6 +384,13 @@ def run_case(node, case, joints, chain, limits, args):
     q_ref = dict(q_goal)
     servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
 
+    # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
+    if args.close_third and case_id == 'touch_toy_3':
+        print('  [GRIP] 已到达目标，闭合夹爪 ...')
+        closed = {n: 0.0 for n in FINGER_JOINTS}
+        node.move_to(with_fingers(q_ref, closed), args.close_sec, args.profile)
+        fingers = closed
+
     # 7) 保持 1.5 秒，让机械臂稳定
     hold_until = time.time() + args.hold_sec
     while time.time() < hold_until:
@@ -429,6 +436,10 @@ def main():
     parser.add_argument('--servo-sec', type=float, default=1.0)
     parser.add_argument('--servo-gain', type=float, default=0.7)
     parser.add_argument('--tol', type=float, default=0.005)
+    parser.add_argument('--close-third', dest='close_third', action='store_true',
+                        default=True, help='第三个玩具到位后闭合夹爪（默认开）')
+    parser.add_argument('--no-close-third', dest='close_third', action='store_false')
+    parser.add_argument('--close-sec', type=float, default=1.0)
     args = parser.parse_args()
 
     # 读全部测例；--only 只用于调试单个玩具
