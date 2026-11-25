@@ -19,6 +19,7 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -35,6 +36,43 @@ NAMES = ['lift_joint', 'pitch_joint', 'joint1', 'joint2', 'joint3',
          'joint4', 'joint5', 'joint6', 'arm_finger_joint1', 'arm_finger_joint2']
 
 STATE_TOPIC = '/joint_states'
+
+
+def _tee_output(path):
+    """把 stdout/stderr 同时写到终端和日志文件。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    log_file = open(path, 'w', encoding='utf-8', buffering=1)
+    lock = threading.Lock()
+
+    original = {}
+
+    def hook(fd):
+        saved = os.dup(fd)
+        read_fd, write_fd = os.pipe()
+        os.dup2(write_fd, fd)
+        os.close(write_fd)
+
+        def pump():
+            while True:
+                try:
+                    data = os.read(read_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                os.write(saved, data)
+                with lock:
+                    log_file.write(data.decode('utf-8', 'replace'))
+                    log_file.flush()
+
+        threading.Thread(target=pump, daemon=True).start()
+        original[fd] = saved
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    hook(1)
+    hook(2)
+    return log_file
 HZ = 50.0
 STARTUP_WAIT = 1.0
 
@@ -203,11 +241,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--input-dir', default=DEFAULT_INPUT_DIR)
     parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument('--log-file', default=os.path.join(BASE_DIR, 'assets', 'q1_run.log'),
+                        help='运行日志路径；传空字符串则不写文件')
     args = parser.parse_args()
+
+    log_handle = None
+    if args.log_file:
+        log_handle = _tee_output(args.log_file)
 
     input_files = sorted(glob.glob(os.path.join(args.input_dir, 'q1*.jsonl')))
     if not input_files:
         print(f'[ERROR] {args.input_dir} 下没有 q1*.jsonl 输入', file=sys.stderr)
+        if log_handle is not None:
+            log_handle.flush()
+            time.sleep(0.1)
         return 1
     os.makedirs(args.output_dir, exist_ok=True)
     print(f'[INFO] 输入目录: {args.input_dir}（{len(input_files)} 个文件）')
@@ -244,6 +291,11 @@ def main():
     node.destroy_node()
     rclpy.shutdown()
     print(f'[DONE] 完成 {total} 个测例，失败 {failed} 个，总耗时 {time.time()-t_all:.0f}s')
+    if log_handle is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        log_handle.flush()
+        time.sleep(0.1)
     return 0 if failed == 0 else 1
 
 

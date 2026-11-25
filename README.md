@@ -53,6 +53,21 @@ cd ~/bajie_ws && colcon build --packages-select bajie_robot
 source install/setup.bash
 ```
 
+### 3.1 运行日志
+
+三道题都会自动把 **stdout/stderr 同时写入日志文件**，失败、超时和 traceback 也会记录：
+
+| 题目 | 默认日志 |
+|:--|:--|
+| 题一 | `assets/q1_run.log` |
+| 题二 | `assets/q2_run.log` |
+| 题三 | `assets/q3_run.log` |
+
+- `--log-file <path>`：改日志路径；
+- `--log-file ''`：关闭自动写文件，只打终端；
+- 程序已经自己写文件，**不要再用 `> assets/xxx.log` 重定向到同一个文件**，否则会互相截断；
+- 有测例失败时，进程退出码为 1。
+
 ## 四、题目一：关节分步驱动与 RViz 展示
 
 **源码**：`src/question1_project/question1_project/q1.py`

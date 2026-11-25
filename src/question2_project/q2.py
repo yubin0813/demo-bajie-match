@@ -20,6 +20,8 @@ import json
 import math
 import os
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 # 默认路径都相对于仓库根目录，评审把仓库放到任何位置都能跑
@@ -27,6 +29,40 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 DEFAULT_INPUT_DIR = os.path.join(BASE_DIR, 'inputs')
 DEFAULT_OUTPUT_DIR = os.path.join(BASE_DIR, 'answers')
 DEFAULT_URDF = os.path.join(BASE_DIR, 'src/question2_project/model/bajie_robot.urdf')
+
+
+def _tee_output(path):
+    """把 stdout/stderr 同时写到终端和日志文件。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    log_file = open(path, 'w', encoding='utf-8', buffering=1)
+    lock = threading.Lock()
+
+    def hook(fd):
+        saved = os.dup(fd)
+        read_fd, write_fd = os.pipe()
+        os.dup2(write_fd, fd)
+        os.close(write_fd)
+
+        def pump():
+            while True:
+                try:
+                    data = os.read(read_fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                os.write(saved, data)
+                with lock:
+                    log_file.write(data.decode('utf-8', 'replace'))
+                    log_file.flush()
+
+        threading.Thread(target=pump, daemon=True).start()
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    hook(1)
+    hook(2)
+    return log_file
 
 
 def _vec(element, attr, default=(0.0, 0.0, 0.0)):
@@ -310,7 +346,13 @@ def main():
     parser.add_argument('--input-dir', default=DEFAULT_INPUT_DIR)
     parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
     parser.add_argument('--urdf', default=DEFAULT_URDF)
+    parser.add_argument('--log-file', default=os.path.join(BASE_DIR, 'assets', 'q2_run.log'),
+                        help='运行日志路径；传空字符串则不写文件')
     args = parser.parse_args()
+
+    log_handle = None
+    if args.log_file:
+        log_handle = _tee_output(args.log_file)
 
     joints = load_joints(args.urdf)
     chain = build_chain(joints)
@@ -320,6 +362,9 @@ def main():
     input_files = sorted(glob.glob(os.path.join(args.input_dir, 'q2*.jsonl')))
     if not input_files:
         print(f'[ERROR] {args.input_dir} 下没有 q2*.jsonl 输入', file=sys.stderr)
+        if log_handle is not None:
+            log_handle.flush()
+            time.sleep(0.1)
         return 1
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -348,6 +393,11 @@ def main():
                 print(f'  - {answer["id"]}')
 
     print(f'[DONE] 完成 {total} 个测例，失败 {failed} 个')
+    if log_handle is not None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        log_handle.flush()
+        time.sleep(0.1)
     return 0 if failed == 0 else 1
 
 
