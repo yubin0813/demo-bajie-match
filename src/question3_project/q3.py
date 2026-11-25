@@ -455,7 +455,9 @@ def run_case(node, case, joints, chain, limits, args):
         raise RuntimeError('没有收到 /joint_states')
 
     # 2) 回到输入给的初始关节角
-    init_target = with_fingers(init_state, fingers)
+    # 回初始位时只复位机械臂和夹爪，升降保持上一次的高度
+    init_target = {n: init_state[n] for n in ARM_JOINTS}
+    init_target.update(fingers)
     node.move_to(init_target, args.reset_sec, args.profile)
     node.wait_until(init_target, timeout=args.settle_sec)
 
