@@ -1,21 +1,21 @@
-[INFO] [1795568536.201120241] [q3]: [CASE] touch_toy_1 (rubik_cube)
-[INFO] [1795568540.886829450] [q3]:   target(base) = [0.5356, -0.3302, 0.0589]
-[INFO] [1795568543.620938937] [q3]:   IK err = 0.03 mm, q = joint1=-0.32, joint2=0.08, joint3=1.16, joint4=-0.46, joint5=-1.26, joint6=0.00
-[INFO] [1795568553.213820908] [q3]:   servo 0: TCP 误差 = 8.3 mm
-[INFO] [1795568554.491387951] [q3]:   servo 1: TCP 误差 = 0.7 mm
-[INFO] [1795568556.027488643] [q3]:   TCP 与玩具距离 = 33.7 mm
-[INFO] [1795568556.028226955] [q3]: [CASE] touch_toy_2 (dinosaur)
-[INFO] [1795568564.286484367] [q3]:   target(base) = [0.5425, -0.1502, 0.0770]
-[INFO] [1795568564.771998486] [q3]:   IK err = 0.00 mm, q = joint1=-0.11, joint2=0.24, joint3=1.21, joint4=-0.16, joint5=-1.40, joint6=0.00
-[INFO] [1795568573.648726783] [q3]:   servo 0: TCP 误差 = 10.3 mm
-[INFO] [1795568574.968764488] [q3]:   servo 1: TCP 误差 = 1.6 mm
-[INFO] [1795568576.497844028] [q3]:   TCP 与玩具距离 = 35.1 mm
-[INFO] [1795568576.499298828] [q3]: [CASE] touch_toy_3 (soft_toy)
-[INFO] [1795568584.673133172] [q3]:   target(base) = [0.5607, 0.0692, 0.0819]
-[INFO] [1795568585.336608101] [q3]:   IK err = 0.00 mm, q = joint1=0.16, joint2=0.23, joint3=1.18, joint4=0.24, joint5=-1.37, joint6=0.00
-[INFO] [1795568594.469342889] [q3]:   servo 0: TCP 误差 = 7.3 mm
-[INFO] [1795568595.748860888] [q3]:   servo 1: TCP 误差 = 0.3 mm
-[INFO] [1795568595.749595788] [q3]:   [GRIP] 已到达目标，夹爪留 2.0 mm 间距 ...
-[INFO] [1795568598.337212569] [q3]:   TCP 与玩具距离 = 26.9 mm
-[INFO] [1795568598.346430343] [q3]: [DONE] 3 个测例 -> /home/yubin0813/bajie-match/answers/q3_demo_output.jsonl
-[INFO] [1795568598.347042400] [q3]: [DONE] 完成 3 个，失败 0 个
+[INFO] [1795586991.914567876] [q3]: [CASE] touch_toy_1 (rubik_cube)
+[INFO] [1795586996.434712202] [q3]:   target(base) = [0.5356, -0.3302, 0.0589]
+[INFO] [1795587003.959215276] [q3]:   IK err = 0.10 mm, q = lift_joint=0.00, joint1=2.64, joint2=2.01, joint3=1.23, joint4=-0.02, joint5=-1.13, joint6=0.00
+[INFO] [1795587014.305964632] [q3]:   servo 0: TCP 误差 = 5.2 mm
+[INFO] [1795587015.582500538] [q3]:   servo 1: TCP 误差 = 0.4 mm
+[INFO] [1795587017.086840787] [q3]:   TCP 与玩具距离 = 31.5 mm
+[INFO] [1795587017.087444901] [q3]: [CASE] touch_toy_2 (dinosaur)
+[INFO] [1795587025.338328641] [q3]:   target(base) = [0.5425, -0.1502, 0.0770]
+[INFO] [1795587032.953951363] [q3]:   IK err = 0.09 mm, q = lift_joint=0.00, joint1=-0.06, joint2=0.21, joint3=1.17, joint4=-0.24, joint5=-1.46, joint6=0.00
+[INFO] [1795587042.840113288] [q3]:   servo 0: TCP 误差 = 7.3 mm
+[INFO] [1795587044.123566309] [q3]:   servo 1: TCP 误差 = 0.7 mm
+[INFO] [1795587045.659128894] [q3]:   TCP 与玩具距离 = 32.6 mm
+[INFO] [1795587045.660186898] [q3]: [CASE] touch_toy_3 (soft_toy)
+[INFO] [1795587053.910522690] [q3]:   target(base) = [0.5607, 0.0692, 0.0819]
+[INFO] [1795587061.475600113] [q3]:   IK err = 0.09 mm, q = lift_joint=0.00, joint1=0.10, joint2=0.20, joint3=1.15, joint4=0.36, joint5=-1.44, joint6=0.00
+[INFO] [1795587071.178822134] [q3]:   servo 0: TCP 误差 = 6.6 mm
+[INFO] [1795587072.470934268] [q3]:   servo 1: TCP 误差 = 0.9 mm
+[INFO] [1795587072.471780257] [q3]:   [GRIP] 已到达目标，夹爪留 2.0 mm 间距 ...
+[INFO] [1795587075.090810703] [q3]:   TCP 与玩具距离 = 32.3 mm
+[INFO] [1795587075.104691247] [q3]: [DONE] 3 个测例 -> /home/yubin0813/bajie-match/answers/q3_demo_output.jsonl
+[INFO] [1795587075.105974114] [q3]: [DONE] 完成 3 个，失败 0 个
