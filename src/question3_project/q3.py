@@ -41,6 +41,33 @@ ALL_JOINTS = ['lift_joint', 'pitch_joint'] + ARM_JOINTS + FINGER_JOINTS
 HZ = 50.0
 
 
+def quintic(s):
+    """五次多项式：两端速度和加速度为 0。"""
+    return s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+
+
+def trapezoid(s, ramp=0.2):
+    """梯形速度：前 20% 加速、中间匀速、最后 20% 减速。"""
+    if s <= 0.0:
+        return 0.0
+    if s >= 1.0:
+        return 1.0
+    peak = 1.0 / (1.0 - ramp)
+    if s < ramp:
+        return peak * s * s / (2.0 * ramp)
+    if s > 1.0 - ramp:
+        return 1.0 - peak * (1.0 - s) ** 2 / (2.0 * ramp)
+    return peak * (ramp / 2.0 + (s - ramp))
+
+
+def profile_s(s, kind):
+    if kind == 'linear':
+        return s
+    if kind == 'quintic':
+        return quintic(s)
+    return trapezoid(s)
+
+
 def load_q2():
     spec = importlib.util.spec_from_file_location('q2_impl', J2_PATH)
     if spec is None or spec.loader is None:
@@ -222,6 +249,77 @@ class Q3(Node):
         msg.header.stamp = self.get_clock().now().to_msg()
         self.publisher_.publish(msg)
 
+    def spin_once(self, timeout=0.05):
+        rclpy.spin_once(self, timeout_sec=timeout)
+
+    def move_to(self, target, duration, profile='trapezoid'):
+        """按给定速度曲线，从当前实际位置走到 target。"""
+        start = {name: self.state.get(name, 0.0) for name in target}
+        steps = max(1, int(duration * HZ))
+        for k in range(steps + 1):
+            s = profile_s(k / steps, profile)
+            current = {name: start[name] + (target[name] - start[name]) * s
+                       for name in target}
+            self.send(current)
+            self.spin_once(0.0)
+            time.sleep(1.0 / HZ)
+
+    def wait_until(self, target, tolerance=0.02, timeout=5.0):
+        """等实际关节角接近 target。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.spin_once(0.05)
+            if self.state is None:
+                continue
+            if all(abs(self.state.get(n, 0.0) - v) < tolerance
+                   for n, v in target.items()):
+                return True
+        return False
+
+
+def with_fingers(arm_q, fingers):
+    target = {n: arm_q[n] for n in ARM_JOINTS}
+    target.update(fingers)
+    return target
+
+
+def run_case(node, case, joints, chain, limits, args):
+    case_id = case['id']
+    init_state = {n: float(case['joint_state'].get(n, 0.0)) for n in ALL_JOINTS}
+    fingers = {n: init_state[n] for n in FINGER_JOINTS}
+
+    print(f'[CASE] {case_id} ({case.get("name", "")})')
+
+    if not node.wait_state(10.0):
+        raise RuntimeError('没有收到 /joint_states')
+
+    init_target = with_fingers(init_state, fingers)
+    node.move_to(init_target, args.reset_sec, args.profile)
+    node.wait_until(init_target, timeout=args.settle_sec)
+
+    _, toy_base = toy_in_base(case)
+    target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
+    print(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
+
+    init_q = {n: init_state[n] for n in ARM_JOINTS}
+    q_goal, err = solve_ik(joints, chain, init_state, target, limits,
+                           init_q, make_seeds(init_q))
+    print(f'  IK err = {err * 1000:.2f} mm, q = ' +
+          ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
+
+    node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
+    node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
+
+    hold_until = time.time() + args.hold_sec
+    while time.time() < hold_until:
+        node.spin_once(0.05)
+
+    actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+    _, t_link = q2.fk(joints, chain, actual)
+    _, t_toy_base = toy_in_base(case)
+    dist = norm([t_link[i] - t_toy_base[i] for i in range(3)])
+    print(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
+
 
 def main():
     parser = argparse.ArgumentParser(description='八界杯初赛 题目三：Isaac Sim 触碰玩具')
@@ -229,6 +327,12 @@ def main():
     parser.add_argument('--only', default=None)
     parser.add_argument('--z-offset', type=float, default=0.03)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--reset-sec', type=float, default=4.0)
+    parser.add_argument('--move-sec', type=float, default=6.0)
+    parser.add_argument('--hold-sec', type=float, default=1.5)
+    parser.add_argument('--settle-sec', type=float, default=4.0)
+    parser.add_argument('--profile', default='trapezoid',
+                        choices=['linear', 'quintic', 'trapezoid'])
     args = parser.parse_args()
 
     cases = load_cases(args.input_dir)
@@ -263,18 +367,20 @@ def main():
 
     rclpy.init()
     node = Q3()
-    if not node.wait_state(10.0):
+    failed = 0
+    try:
+        for case in cases:
+            try:
+                run_case(node, case, joints, chain, limits, args)
+            except Exception as exc:
+                failed += 1
+                print(f'[ERROR] {case.get("id")}: {exc!r}', file=sys.stderr)
+    finally:
+        node.destroy_node()
         rclpy.shutdown()
-        return 1
-    print(node.state)
-    node.send({'joint1': 0.1})
-    end = time.time() + 2
-    while time.time() < end:
-        rclpy.spin_once(node, timeout_sec=0.1)
-    print(node.state['joint1'])
-    node.destroy_node()
-    rclpy.shutdown()
-    return 0
+
+    print(f'[DONE] 失败 {failed} 个')
+    return 0 if failed == 0 else 1
 
 
 if __name__ == '__main__':
