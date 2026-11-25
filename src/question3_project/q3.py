@@ -548,6 +548,11 @@ def main():
         return 0
 
     # 真正执行：初始化节点，逐个测例“复位 -> IK -> 轨迹 -> 伺服 -> 写答案”
+    # 先清空旧答案：本次如果全部失败，不能留下上一次的成功结果
+    os.makedirs(args.output_dir, exist_ok=True)
+    out_path = os.path.join(args.output_dir, 'q3_demo_output.jsonl')
+    open(out_path, 'w').close()
+
     rclpy.init()
     node = Q3()
     answers = []
@@ -567,8 +572,6 @@ def main():
         rclpy.shutdown()
 
     if answers:
-        os.makedirs(args.output_dir, exist_ok=True)
-        out_path = os.path.join(args.output_dir, 'q3_demo_output.jsonl')
         with open(out_path, 'w') as fout:
             for answer in answers:
                 fout.write(json.dumps(answer) + '\n')
