@@ -15,7 +15,8 @@
 
 import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import (PackageNotFoundError,
+                                          get_package_share_directory)
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import Command, LaunchConfiguration
@@ -24,7 +25,12 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
-    pkg_path = get_package_share_directory('bajie_robot')
+    try:
+        pkg_path = get_package_share_directory('bajie_robot')
+    except PackageNotFoundError as exc:
+        raise RuntimeError(
+            '未找到 bajie_robot 包，请先编译官方 URDF 工作空间并 source install/setup.bash'
+        ) from exc
     here = os.path.dirname(os.path.abspath(__file__))
     rviz_config = os.path.normpath(os.path.join(here, '..', 'rviz', 'display_fixed.rviz'))
 
