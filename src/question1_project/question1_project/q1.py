@@ -175,13 +175,21 @@ class Q1(Node):
             self.phase(self.idx['gripper'], [0.0, 0.0], move)
             self.record('gripper_close')
 
-        # 题面只定义 step=all：按顺序跑完升降、头部、机械臂、夹爪
-        if step != 'all':
-            self.get_logger().warn(f'step={step}，题面只定义 all，按 all 执行')
-        do_lift()
-        do_head()
-        do_arm()
-        do_gripper()
+        if step == 'all':
+            do_lift()
+            do_head()
+            do_arm()
+            do_gripper()
+        elif step == 'lift':
+            do_lift()
+        elif step == 'head':
+            do_head()
+        elif step == 'arm':
+            do_arm()
+        elif step == 'gripper':
+            do_gripper()
+        else:
+            raise ValueError(f'未知 step: {step}')
 
         return {
             'id': inp.get('id', f'q1_all_seed{seed}'),
