@@ -50,11 +50,17 @@ def load_joints(path):
         # <joint> 自己的属性只有 name/type，其余都是子元素
         origin = joint.find('origin')
         axis = joint.find('axis')
+        parent = joint.find('parent')
+        child = joint.find('child')
 
-        joints[joint.get('name')] = {
+        name = joint.get('name')
+        if parent is None or child is None:
+            raise ValueError(f'关节 {name} 缺少 <parent> 或 <child>')
+
+        joints[name] = {
             'type': joint.get('type'),
-            'parent': joint.find('parent').get('link'),
-            'child': joint.find('child').get('link'),
+            'parent': parent.get('link'),
+            'child': child.get('link'),
             'rpy': _vec(origin, 'rpy'),
             'xyz': _vec(origin, 'xyz'),
             'axis': _vec(axis, 'xyz', (1.0, 0.0, 0.0)),
@@ -72,6 +78,9 @@ def build_chain(joints, leaf='objects_link', root='base_footprint'):
     chain = []
     link = leaf
     while link != root:
+        if link not in joint_of_child:
+            raise ValueError(
+                f'从 {leaf} 回溯到 {root} 时在 {link} 断链，找不到连到它的关节')
         name = joint_of_child[link]       # 这个 link 是由哪个关节连上来的
         chain.append(name)
         link = joints[name]['parent']     # 继续往上一级
@@ -206,14 +215,14 @@ def R_to_quat(R):
         y = (R[0][2] - R[2][0]) / scale
         z = (R[1][0] - R[0][1]) / scale
         w = 0.25 * scale
-    elif max_diag == R[0][0]:
+    elif R[0][0] >= R[1][1] and R[0][0] >= R[2][2]:
         # x 分量最大：x 用 0.25*scale 直接算，其余用对称/反对称组合
         scale = math.sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2
         x = 0.25 * scale
         y = (R[0][1] + R[1][0]) / scale
         z = (R[0][2] + R[2][0]) / scale
         w = (R[2][1] - R[1][2]) / scale
-    elif max_diag == R[1][1]:
+    elif R[1][1] >= R[2][2]:
         # y 分量最大
         scale = math.sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2
         x = (R[0][1] + R[1][0]) / scale
@@ -261,6 +270,10 @@ def pose_dict(R, t):
 
 def solve_case(case, joints, chain):
     """单个测例：输入 dict -> 输出 dict（id + 两个位姿）。"""
+    for key in ('joint_state', 'scene_object_in_base_footprint'):
+        if key not in case:
+            raise ValueError(f'{case.get("id")} 缺少字段 {key}')
+
     # 1) 关节状态 -> 夹爪在底盘系下的位姿
     joint_state = case.get('joint_state') or {}
     R_link, t_link = fk(joints, chain, joint_state)
@@ -335,7 +348,7 @@ def main():
                 print(f'  - {answer["id"]}')
 
     print(f'[DONE] 完成 {total} 个测例，失败 {failed} 个')
-    return 0
+    return 0 if failed == 0 else 1
 
 
 if __name__ == '__main__':
