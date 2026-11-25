@@ -469,7 +469,9 @@ def run_case(node, case, joints, chain, limits, args):
     LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
     # 4) 位置 IK（只用 6 个臂关节）
-    fixed = {LIFT_JOINT: lift} if lift is not None else {}
+    fixed = {n: init_state[n] for n in args.fixed_joints if n in IK_JOINTS}
+    if lift is not None:
+        fixed[LIFT_JOINT] = lift
     init_q = {n: init_state[n] for n in IK_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                            init_q, make_seeds(init_q), fixed=fixed)
@@ -550,8 +552,10 @@ def main():
     parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
     parser.add_argument('--only', default=None)
     parser.add_argument('--z-offset', type=float, default=0.03)
-    parser.add_argument('--lift', type=float, default=None,
-                        help='固定升降高度（米）；不给则让 IK 自己决定')
+    parser.add_argument('--lift', type=float, default=0.10,
+                        help='固定升降高度（米）；默认 0.10')
+    parser.add_argument('--fixed-joints', default='joint6',
+                        help='固定不参与 IK 的关节，逗号分隔；默认 joint6')
     parser.add_argument('--lift-first', dest='lift_first', action='store_true',
                         default=True, help='先抬升降，再动机械臂（默认开）')
     parser.add_argument('--no-lift-first', dest='lift_first', action='store_false')
@@ -591,6 +595,7 @@ def main():
 
     args = parser.parse_args()
     args.case_params = load_case_params(args.case_params)
+    args.fixed_joints = [n.strip() for n in args.fixed_joints.split(',') if n.strip()]
 
     # 读全部测例；--only 只用于调试单个玩具
     cases = load_cases(args.input_dir)
@@ -621,7 +626,9 @@ def main():
 
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
-            fixed = {LIFT_JOINT: lift} if lift is not None else {}
+            fixed = {n: init_state[n] for n in args.fixed_joints if n in IK_JOINTS}
+            if lift is not None:
+                fixed[LIFT_JOINT] = lift
             init_q = {n: init_state[n] for n in IK_JOINTS}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                                    init_q, make_seeds(init_q), fixed=fixed)
