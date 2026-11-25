@@ -342,6 +342,9 @@ def with_fingers(arm_q, fingers):
 def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
     """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
     # 仿照“积分控制”：每轮把 dq 累加到 q_ref，直到实际 TCP 足够接近目标
+    q_start = dict(q_ref)
+    prev_dist = None
+
     for it in range(args.servo_iters):
         actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
         actual_arm = {n: actual[n] for n in ARM_JOINTS}
@@ -354,11 +357,19 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         if dist < args.tol:
             break
 
-        # 增益 < 1，防止一次修正过猛导致来回过冲
+        # 误差反而变大：说明这一步迈过头/被卡住，减小增益，避免积分饱和
+        gain = args.servo_gain
+        if prev_dist is not None and dist > prev_dist * 1.2:
+            gain *= 0.3
+        prev_dist = dist
+
         dq = dls_step(jac, err)
         for k, name in enumerate(ARM_JOINTS):
             lo, hi = limits.get(name, (-math.pi, math.pi))
-            q_ref[name] = min(max(q_ref[name] + args.servo_gain * dq[k], lo), hi)
+            # 相对初始解的偏移限幅：允许补偿静差，但不允许一路累加到失控
+            lo = max(lo, q_start[name] - args.servo_max_offset)
+            hi = min(hi, q_start[name] + args.servo_max_offset)
+            q_ref[name] = min(max(q_ref[name] + gain * dq[k], lo), hi)
 
         node.move_to(with_fingers(q_ref, fingers), args.servo_sec, args.profile)
 
@@ -459,7 +470,9 @@ def main():
                         choices=['linear', 'quintic', 'trapezoid'])
     parser.add_argument('--servo-iters', type=int, default=6)
     parser.add_argument('--servo-sec', type=float, default=1.0)
-    parser.add_argument('--servo-gain', type=float, default=0.7)
+    parser.add_argument('--servo-gain', type=float, default=0.5)
+    parser.add_argument('--servo-max-offset', type=float, default=0.35,
+                        help='q_ref 相对 IK 解的最大偏移（弧度），防止积分饱和')
     parser.add_argument('--tol', type=float, default=0.005)
     parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
                         help='等 /joint_states 的超时（秒）')
