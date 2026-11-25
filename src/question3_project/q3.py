@@ -40,9 +40,13 @@ J2_PATH = os.path.join(HERE, '..', 'question2_project', 'q2.py')
 CTRL_TOPIC = '/actuator/motor/joint/ctrl'
 STATE_TOPIC = '/joint_states'
 
+LIFT_JOINT = 'lift_joint'
+PITCH_JOINT = 'pitch_joint'
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 FINGER_JOINTS = ['arm_finger_joint1', 'arm_finger_joint2']
-ALL_JOINTS = ['lift_joint', 'pitch_joint'] + ARM_JOINTS + FINGER_JOINTS
+# IK 的自由度：升降 + 俯仰 + 6 个臂关节
+IK_JOINTS = [LIFT_JOINT, PITCH_JOINT] + ARM_JOINTS
+ALL_JOINTS = IK_JOINTS + FINGER_JOINTS
 
 # 控制频率：50 Hz，即每 20 ms 发一帧关节目标
 LOGGER = rclpy.logging.get_logger('q3')
@@ -55,6 +59,8 @@ IK_EPS = 1e-5             # 数值雅可比差分步长（弧度）
 IK_DAMPING = 1e-4         # 阻尼最小二乘的 λ²
 IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
 IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
+IK_LIFT_WEIGHT = 2.0      # 升降 1 米折算成多少弧度的行程
+IK_PITCH_WEIGHT = 0.5     # 俯仰行程权重
 FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
 
 
@@ -167,14 +173,14 @@ def arm_fk(joints, chain, full_state, arm_q):
 
 
 def numeric_jacobian(joints, chain, full_state, q):
-    """3x6 数值雅可比：d(TCP)/dq。"""
+    """3x8 数值雅可比：d(TCP)/dq（升降、俯仰、6 个臂关节）。"""
     # 当前 TCP 位置作为基准
     p0, _ = arm_fk(joints, chain, full_state, q)
-    jac = [[0.0] * 6 for _ in range(3)]
+    jac = [[0.0] * len(IK_JOINTS) for _ in range(3)]
     eps = IK_EPS
 
-    # 第 k 列 = TCP 对第 k 个关节的偏导，用中心差分的前向形式近似
-    for k, name in enumerate(ARM_JOINTS):
+    # 第 k 列 = TCP 对第 k 个关节的偏导
+    for k, name in enumerate(IK_JOINTS):
         bumped = dict(q)
         bumped[name] += eps
         p1, _ = arm_fk(joints, chain, full_state, bumped)
@@ -210,12 +216,12 @@ def dls_step(jac, err):
     """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
     # 阻尼项：J 接近奇异时抑制 dq 爆炸
     lam = IK_DAMPING
-    A = [[sum(jac[i][k] * jac[j][k] for k in range(6)) + (lam if i == j else 0.0)
-          for j in range(3)] for i in range(3)]
+    A = [[sum(jac[i][k] * jac[j][k] for k in range(len(IK_JOINTS)))
+          + (lam if i == j else 0.0) for j in range(3)] for i in range(3)]
 
     # 先解 (J J^T + λI) y = e，再 dq = J^T y
     y = solve_linear(A, err)
-    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(6)]
+    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(len(IK_JOINTS))]
 
     # 单步限幅，避免一次转动过大
     step = max(abs(v) for v in dq)
@@ -225,8 +231,18 @@ def dls_step(jac, err):
 
 
 def make_seeds(init_q):
-    """初始解 + joint1 / joint2 偏置，避免陷入局部极小。"""
+    """初始解 + 升降/俯仰/joint1/joint2 偏置，避免陷入局部极小。"""
     seeds = [dict(init_q)]
+
+    # 升降台和头部俯仰：多给几个高度/角度，让 IK 自己决定要不要用它们
+    for lift in (0.10, 0.20, 0.30):
+        seed = dict(init_q)
+        seed[LIFT_JOINT] = lift
+        seeds.append(seed)
+    for pitch in (-0.20, 0.20):
+        seed = dict(init_q)
+        seed[PITCH_JOINT] = pitch
+        seeds.append(seed)
 
     # joint1 是“绕臂轴转”，多给几个相差较大的起点，覆盖不同解分支
     for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
@@ -240,11 +256,12 @@ def make_seeds(init_q):
     return seeds
 
 
-def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250):
+def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250,
+             lift_weight=IK_LIFT_WEIGHT, pitch_weight=IK_PITCH_WEIGHT):
     """位置 IK，多起点，返回 (q, 位置误差)。"""
     best = None
     for seed in seeds:
-        q = {name: seed[name] for name in ARM_JOINTS}
+        q = {name: seed[name] for name in IK_JOINTS}
 
         # 从该起点迭代：算误差 -> 求 dq -> 限位更新
         for _ in range(iters):
@@ -254,7 +271,7 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
                 break
 
             dq = dls_step(jac, err)
-            for k, name in enumerate(ARM_JOINTS):
+            for k, name in enumerate(IK_JOINTS):
                 lo, hi = limits.get(name, (-math.pi, math.pi))
                 q[name] = min(max(q[name] + dq[k], lo), hi)
 
@@ -262,6 +279,8 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
         p, _ = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
         travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
+        travel += lift_weight * abs(q[LIFT_JOINT] - init_q[LIFT_JOINT])
+        travel += pitch_weight * abs(q[PITCH_JOINT] - init_q[PITCH_JOINT])
         cost = err + IK_TRAVEL_WEIGHT * travel
         if best is None or cost < best[0]:
             best = (cost, q, err)
@@ -332,9 +351,9 @@ class Q3(Node):
         return False
 
 
-def with_fingers(arm_q, fingers):
-    """把 6 个臂关节和 2 个手指拼成一条完整控制消息。"""
-    target = {n: arm_q[n] for n in ARM_JOINTS}
+def with_fingers(joint_q, fingers):
+    """把升降、俯仰、6 个臂关节和 2 个手指拼成一条完整控制消息。"""
+    target = {n: joint_q[n] for n in IK_JOINTS}
     target.update(fingers)
     return target
 
@@ -347,10 +366,10 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
 
     for it in range(args.servo_iters):
         actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
-        actual_arm = {n: actual[n] for n in ARM_JOINTS}
+        actual_q = {n: actual[n] for n in IK_JOINTS}
 
         # 用实际关节角算当前 TCP，误差才是“真实误差”
-        jac, p = numeric_jacobian(joints, chain, actual, actual_arm)
+        jac, p = numeric_jacobian(joints, chain, actual, actual_q)
         err = [target[i] - p[i] for i in range(3)]
         dist = norm(err)
         LOGGER.info(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
@@ -364,7 +383,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         prev_dist = dist
 
         dq = dls_step(jac, err)
-        for k, name in enumerate(ARM_JOINTS):
+        for k, name in enumerate(IK_JOINTS):
             lo, hi = limits.get(name, (-math.pi, math.pi))
             # 相对初始解的偏移限幅：允许补偿静差，但不允许一路累加到失控
             lo = max(lo, q_start[name] - args.servo_max_offset)
@@ -400,11 +419,13 @@ def run_case(node, case, joints, chain, limits, args):
     LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
     # 4) 位置 IK
-    init_q = {n: init_state[n] for n in ARM_JOINTS}
+    init_q = {n: init_state[n] for n in IK_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                           init_q, make_seeds(init_q))
+                           init_q, make_seeds(init_q),
+                           lift_weight=args.lift_weight,
+                           pitch_weight=args.pitch_weight)
     LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
-          ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
+          ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
 
     # 5) 发布轨迹，走到 IK 解
     node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
@@ -474,6 +495,9 @@ def main():
     parser.add_argument('--servo-max-offset', type=float, default=0.35,
                         help='q_ref 相对 IK 解的最大偏移（弧度），防止积分饱和')
     parser.add_argument('--tol', type=float, default=0.005)
+    parser.add_argument('--lift-weight', type=float, default=IK_LIFT_WEIGHT,
+                        help='升降行程权重；设为 0 让 IK 自由使用升降台')
+    parser.add_argument('--pitch-weight', type=float, default=IK_PITCH_WEIGHT)
     parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
                         help='等 /joint_states 的超时（秒）')
     parser.add_argument('--close-on', default='soft_toy',
@@ -512,11 +536,13 @@ def main():
 
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
-            init_q = {n: init_state[n] for n in ARM_JOINTS}
+            init_q = {n: init_state[n] for n in IK_JOINTS}
             q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                                   init_q, make_seeds(init_q))
+                                   init_q, make_seeds(init_q),
+                           lift_weight=args.lift_weight,
+                           pitch_weight=args.pitch_weight)
             LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
-                  ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
+                  ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
         return 0
 
     # 真正执行：初始化节点，逐个测例“复位 -> IK -> 轨迹 -> 伺服 -> 写答案”
