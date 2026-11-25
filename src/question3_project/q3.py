@@ -1,12 +1,17 @@
 """题目三：在 Isaac Sim 中触碰玩具。
 
-当前进度：Step 2 —— 读入测例，把玩具世界位姿换算到底盘坐标系。
+整体流程：
+    读 q3*.jsonl（玩具世界位姿）
+      -> 换算到基座系（toy_in_base）
+      -> 位置 IK 求 6 个臂关节（solve_ik）
+      -> 50 Hz 五次/梯形插值发布目标角（move_to）
+      -> 读实际 /joint_states 做闭环修正（servo_to）
+      -> 用实际关节角做 FK，写 answers/q3_demo_output.jsonl
 
 用法：
-    python3 src/question3_project/q3.py --dry-run
-    python3 src/question3_project/q3.py --dry-run --only touch_toy_1
-
-不开 --dry-run 时运行 Step 1 的节点连接测试。
+    python3 src/question3_project/q3.py --dry-run          # 只规划，不动机器人
+    python3 src/question3_project/q3.py                    # 全部测例
+    python3 src/question3_project/q3.py --only touch_toy_1 # 只跑一个
 """
 
 import argparse
@@ -38,6 +43,7 @@ ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
 FINGER_JOINTS = ['arm_finger_joint1', 'arm_finger_joint2']
 ALL_JOINTS = ['lift_joint', 'pitch_joint'] + ARM_JOINTS + FINGER_JOINTS
 
+# 控制频率：50 Hz，即每 20 ms 发一帧关节目标
 HZ = 50.0
 
 
@@ -69,6 +75,7 @@ def profile_s(s, kind):
 
 
 def load_q2():
+    """按路径加载题二的 q2.py，复用 FK / 矩阵工具。"""
     spec = importlib.util.spec_from_file_location('q2_impl', J2_PATH)
     if spec is None or spec.loader is None:
         raise RuntimeError(f'无法加载 {J2_PATH}')
@@ -93,15 +100,20 @@ def load_cases(input_dir):
 
 def toy_in_base(case):
     """玩具在底盘系下的位姿：(R_toy_base, t_toy_base)。"""
+    # 底盘在世界系下的位姿 T_base_world
     base = case['base_footprint_in_world']
     R_bw = q2.rpy_to_R(*base['rpy'])
     t_bw = list(base['xyz'])
 
+    # 玩具在世界系下的位姿 T_toy_world
     toy = case['scene_object_in_world']
     R_tw = q2.rpy_to_R(*toy['rpy'])
     t_tw = list(toy['xyz'])
 
+    # T_base_world 的逆：世界系 -> 底盘系
     R_wb, t_wb = q2.invert(R_bw, t_bw)
+
+    # T_toy_base = T_base_world^-1 * T_toy_world
     R_tb = q2.mat_mul(R_wb, R_tw)
     t_tb = [t_wb[i] + q2.mat_vec(R_wb, t_tw)[i] for i in range(3)]
     return R_tb, t_tb
@@ -111,6 +123,7 @@ def toy_in_base(case):
 def load_limits(path):
     """从 URDF 读关节限位：{关节名: (lower, upper)}。"""
     limits = {}
+    # 只取带 <limit> 的关节；没有 limit 的（fixed / continuous）跳过
     for joint in ET.parse(path).getroot().findall('joint'):
         limit = joint.find('limit')
         if limit is None:
@@ -136,9 +149,12 @@ def arm_fk(joints, chain, full_state, arm_q):
 
 def numeric_jacobian(joints, chain, full_state, q):
     """3x6 数值雅可比：d(TCP)/dq。"""
+    # 当前 TCP 位置作为基准
     p0, _ = arm_fk(joints, chain, full_state, q)
     jac = [[0.0] * 6 for _ in range(3)]
     eps = 1e-5
+
+    # 第 k 列 = TCP 对第 k 个关节的偏导，用中心差分的前向形式近似
     for k, name in enumerate(ARM_JOINTS):
         bumped = dict(q)
         bumped[name] += eps
@@ -151,7 +167,10 @@ def numeric_jacobian(joints, chain, full_state, q):
 def solve_linear(A, b):
     """3x3 线性方程组，列主元高斯消元。"""
     n = len(b)
+    # 增广矩阵 [A | b]
     M = [list(A[i]) + [b[i]] for i in range(n)]
+
+    # 前向消元：每列选绝对值最大的行做主元，避免除零/放大误差
     for col in range(n):
         pivot = max(range(col, n), key=lambda r: abs(M[r][col]))
         M[col], M[pivot] = M[pivot], M[col]
@@ -159,6 +178,8 @@ def solve_linear(A, b):
             factor = M[row][col] / M[col][col]
             for k in range(col, n + 1):
                 M[row][k] -= factor * M[col][k]
+
+    # 回代
     x = [0.0] * n
     for row in range(n - 1, -1, -1):
         s = M[row][n] - sum(M[row][k] * x[k] for k in range(row + 1, n))
@@ -168,12 +189,16 @@ def solve_linear(A, b):
 
 def dls_step(jac, err):
     """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
+    # 阻尼项：J 接近奇异时抑制 dq 爆炸
     lam = 1e-4
     A = [[sum(jac[i][k] * jac[j][k] for k in range(6)) + (lam if i == j else 0.0)
           for j in range(3)] for i in range(3)]
+
+    # 先解 (J J^T + λI) y = e，再 dq = J^T y
     y = solve_linear(A, err)
     dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(6)]
 
+    # 单步限幅，避免一次转动过大
     step = max(abs(v) for v in dq)
     if step > 0.2:
         dq = [v * 0.2 / step for v in dq]
@@ -183,6 +208,8 @@ def dls_step(jac, err):
 def make_seeds(init_q):
     """初始解 + joint1 / joint2 偏置，避免陷入局部极小。"""
     seeds = [dict(init_q)]
+
+    # joint1 是“绕臂轴转”，多给几个相差较大的起点，覆盖不同解分支
     for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
         seed = dict(init_q)
         seed['joint1'] = j1
@@ -199,6 +226,8 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
     best = None
     for seed in seeds:
         q = {name: seed[name] for name in ARM_JOINTS}
+
+        # 从该起点迭代：算误差 -> 求 dq -> 限位更新
         for _ in range(iters):
             jac, p = numeric_jacobian(joints, chain, full_state, q)
             err = [target[i] - p[i] for i in range(3)]
@@ -210,6 +239,7 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
                 lo, hi = limits.get(name, (-math.pi, math.pi))
                 q[name] = min(max(q[name] + dq[k], lo), hi)
 
+        # 该起点的最终误差；再加一点“关节行程”权重，避免舍近求远
         p, _ = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
         travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
@@ -229,11 +259,13 @@ class Q3(Node):
         self.state = None
 
     def on_state(self, msg):
+        # JointState 是“名字列表 + 位置列表”，转成 {关节名: 角度} 方便按名取
         self.state = {}
         for name, pos in zip(msg.name, msg.position):
             self.state[name] = float(pos)
 
     def wait_state(self, timeout):
+        # 等第一帧 /joint_states；spin_once 才会触发 on_state
         deadline = time.time() + timeout
         while self.state is None and deadline >= time.time():
             rclpy.spin_once(self, timeout_sec=0.1)
@@ -243,6 +275,7 @@ class Q3(Node):
         return True
 
     def send(self, target):
+        # target 是 {关节名: 目标角}，name 与 position 必须一一对应
         msg = JointState()
         msg.name = list(target)
         msg.position = [float(v) for v in target.values()]
@@ -254,8 +287,11 @@ class Q3(Node):
 
     def move_to(self, target, duration, profile='trapezoid'):
         """按给定速度曲线，从当前实际位置走到 target。"""
+        # 起点取“实际值”，而不是上一条指令，避免误差累积
         start = {name: self.state.get(name, 0.0) for name in target}
         steps = max(1, int(duration * HZ))
+
+        # 每 20 ms 发一帧插值后的目标
         for k in range(steps + 1):
             s = profile_s(k / steps, profile)
             current = {name: start[name] + (target[name] - start[name]) * s
@@ -265,7 +301,7 @@ class Q3(Node):
             time.sleep(1.0 / HZ)
 
     def wait_until(self, target, tolerance=0.02, timeout=5.0):
-        """等实际关节角接近 target。"""
+        """等实际关节角接近 target（用于判断这段轨迹走完没有）。"""
         deadline = time.time() + timeout
         while time.time() < deadline:
             self.spin_once(0.05)
@@ -278,6 +314,7 @@ class Q3(Node):
 
 
 def with_fingers(arm_q, fingers):
+    """把 6 个臂关节和 2 个手指拼成一条完整控制消息。"""
     target = {n: arm_q[n] for n in ARM_JOINTS}
     target.update(fingers)
     return target
@@ -285,10 +322,12 @@ def with_fingers(arm_q, fingers):
 
 def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
     """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
+    # 仿照“积分控制”：每轮把 dq 累加到 q_ref，直到实际 TCP 足够接近目标
     for it in range(args.servo_iters):
         actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
         actual_arm = {n: actual[n] for n in ARM_JOINTS}
 
+        # 用实际关节角算当前 TCP，误差才是“真实误差”
         jac, p = numeric_jacobian(joints, chain, actual, actual_arm)
         err = [target[i] - p[i] for i in range(3)]
         dist = norm(err)
@@ -296,6 +335,7 @@ def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
         if dist < args.tol:
             break
 
+        # 增益 < 1，防止一次修正过猛导致来回过冲
         dq = dls_step(jac, err)
         for k, name in enumerate(ARM_JOINTS):
             lo, hi = limits.get(name, (-math.pi, math.pi))
@@ -315,35 +355,44 @@ def run_case(node, case, joints, chain, limits, args):
 
     print(f'[CASE] {case_id} ({case.get("name", "")})')
 
+    # 1) 等仿真状态
     if not node.wait_state(10.0):
         raise RuntimeError('没有收到 /joint_states')
 
+    # 2) 回到输入给的初始关节角
     init_target = with_fingers(init_state, fingers)
     node.move_to(init_target, args.reset_sec, args.profile)
     node.wait_until(init_target, timeout=args.settle_sec)
 
+    # 3) 目标点 = 玩具中心在底盘系下的位置 + 抬高量
     _, toy_base = toy_in_base(case)
     target = [toy_base[0], toy_base[1], toy_base[2] + args.z_offset]
     print(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
 
+    # 4) 位置 IK
     init_q = {n: init_state[n] for n in ARM_JOINTS}
     q_goal, err = solve_ik(joints, chain, init_state, target, limits,
                            init_q, make_seeds(init_q))
     print(f'  IK err = {err * 1000:.2f} mm, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
 
+    # 5) 发布轨迹，走到 IK 解
     node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
     node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
 
+    # 6) 闭环修正：仿真控制器有静差，纯 IK 到不了
     q_ref = dict(q_goal)
     servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
 
+    # 7) 保持 1.5 秒，让机械臂稳定
     hold_until = time.time() + args.hold_sec
     while time.time() < hold_until:
         node.spin_once(0.05)
 
+    # 8) 答案必须用“实际”关节角，而不是发出去的指令
     actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
 
+    # 9) objects_link 在基座系的位姿；再求玩具在 objects_link 中的位姿
     R_link, t_link = q2.fk(joints, chain, actual)
     R_inv, t_inv = q2.invert(R_link, t_link)
 
@@ -382,6 +431,7 @@ def main():
     parser.add_argument('--tol', type=float, default=0.005)
     args = parser.parse_args()
 
+    # 读全部测例；--only 只用于调试单个玩具
     cases = load_cases(args.input_dir)
     if args.only:
         cases = [c for c in cases if c.get('id') == args.only]
@@ -393,6 +443,7 @@ def main():
     chain = q2.build_chain(joints)
     limits = load_limits(DEFAULT_URDF)
 
+    # --dry-run：只打印目标点与 IK，不发任何控制消息
     if args.dry_run:
         for case in cases:
             _, t_toy_base = toy_in_base(case)
@@ -412,6 +463,7 @@ def main():
                   ', '.join(f'{n}={q_goal[n]:.2f}' for n in ARM_JOINTS))
         return 0
 
+    # 真正执行：初始化节点，逐个测例“复位 -> IK -> 轨迹 -> 伺服 -> 写答案”
     rclpy.init()
     node = Q3()
     answers = []
