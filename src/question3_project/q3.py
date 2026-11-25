@@ -283,6 +283,31 @@ def with_fingers(arm_q, fingers):
     return target
 
 
+def servo_to(node, target, joints, chain, limits, fingers, q_ref, args):
+    """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
+    for it in range(args.servo_iters):
+        actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+        actual_arm = {n: actual[n] for n in ARM_JOINTS}
+
+        jac, p = numeric_jacobian(joints, chain, actual, actual_arm)
+        err = [target[i] - p[i] for i in range(3)]
+        dist = norm(err)
+        print(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
+        if dist < args.tol:
+            break
+
+        dq = dls_step(jac, err)
+        for k, name in enumerate(ARM_JOINTS):
+            lo, hi = limits.get(name, (-math.pi, math.pi))
+            q_ref[name] = min(max(q_ref[name] + args.servo_gain * dq[k], lo), hi)
+
+        node.move_to(with_fingers(q_ref, fingers), args.servo_sec, args.profile)
+
+        deadline = time.time() + 0.2
+        while time.time() < deadline:
+            node.spin_once(0.05)
+
+
 def run_case(node, case, joints, chain, limits, args):
     case_id = case['id']
     init_state = {n: float(case['joint_state'].get(n, 0.0)) for n in ALL_JOINTS}
@@ -310,6 +335,9 @@ def run_case(node, case, joints, chain, limits, args):
     node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
     node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
 
+    q_ref = dict(q_goal)
+    servo_to(node, target, joints, chain, limits, fingers, q_ref, args)
+
     hold_until = time.time() + args.hold_sec
     while time.time() < hold_until:
         node.spin_once(0.05)
@@ -333,6 +361,10 @@ def main():
     parser.add_argument('--settle-sec', type=float, default=4.0)
     parser.add_argument('--profile', default='trapezoid',
                         choices=['linear', 'quintic', 'trapezoid'])
+    parser.add_argument('--servo-iters', type=int, default=6)
+    parser.add_argument('--servo-sec', type=float, default=1.0)
+    parser.add_argument('--servo-gain', type=float, default=0.7)
+    parser.add_argument('--tol', type=float, default=0.005)
     args = parser.parse_args()
 
     cases = load_cases(args.input_dir)
