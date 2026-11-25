@@ -10,7 +10,7 @@
 | 参赛者 / 团队 | `<报名姓名或团队名称>` |
 | 作品版本 | `<本次提交的 commit id>` |
 | 作品仓库 | `<AtomGit 仓库完整链接>` |
-| 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ⬜ 待实现 |
+| 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 🔄 代码完成，待仿真运行 |
 
 ## 二、目录结构
 
@@ -22,7 +22,7 @@
 │   ├── question1_project/          # 题一：rclpy 节点 + launch/rviz
 │   │   ├── launch/display_fixed.launch.py
 │   │   ├── rviz/display_fixed.rviz
-│   │   └── question1_project/test.py
+│   │   └── question1_project/q1.py
 │   └── question2_project/          # 题二：纯 Python，无 ROS 依赖
 │       ├── q2.py                   # 核心 + 批量入口
 │       ├── check_q2.py             # 自检
@@ -40,7 +40,7 @@
 - **Python 3.10+**（题二只用标准库：`json` / `math` / `xml.etree.ElementTree` / `argparse` / `glob`）
 - 官方机器人模型：`bajie_robot`（URDF 仓库：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-urdf>）
   - 题一 RViz 需要安装该包；题二使用的是展开后的 `model/bajie_robot.urdf`，无需安装。
-- 题三：Isaac Sim 4.5 + ROS 2 Bridge（待补）
+- 题三：Isaac Sim 4.5 + ROS 2 Bridge（`/joint_states`、`/actuator/motor/joint/ctrl`）
 
 安装 `bajie_robot`（题一 RViz 用）：
 
@@ -53,7 +53,7 @@ source install/setup.bash
 
 ## 四、题目一：关节分步驱动与 RViz 展示
 
-**源码**：`src/question1_project/question1_project/test.py`
+**源码**：`src/question1_project/question1_project/q1.py`
 **启动文件**：`src/question1_project/launch/display_fixed.launch.py`
 **输入**：`inputs/q1_demo_input.jsonl`
 **输出**：`answers/q1_demo_output.jsonl`
@@ -74,13 +74,13 @@ ros2 launch src/question1_project/launch/display_fixed.launch.py
 
 ```bash
 source /opt/ros/humble/setup.bash
-python3 src/question1_project/question1_project/test.py
+python3 src/question1_project/question1_project/q1.py
 ```
 
 也可指定目录：
 
 ```bash
-python3 src/question1_project/question1_project/test.py \
+python3 src/question1_project/question1_project/q1.py \
     --input-dir inputs --output-dir answers
 ```
 
@@ -192,13 +192,54 @@ python3 src/question2_project/check_q2.py
 
 覆盖官方示例、无关关节不变性、`lift_joint` 纯 z 平移、`joint6` 只改姿态、往返变换、姿态表示自洽、输出结构。运行日志见 `assets/q2_run.log` 与 `assets/q2_selfcheck.log`。
 
-## 六、题目三：Isaac Sim 触碰玩具（待实现）
+## 六、题目三：Isaac Sim 触碰玩具
 
-- 源码目录：`src/question3_project/`（待补）
-- 输入：`inputs/q3_demo_input.jsonl`（三个玩具测例）
-- 输出：`answers/q3_demo_output.jsonl`
-- 运行前提：Isaac Sim 4.5 打开官方场景 `scene/abr_scene.usd`，启用 ROS 2 Bridge；话题 `/joint_states` 与 `/actuator/motor/joint/ctrl`
-- 状态：⬜ 待实现，完成后在本节补充场景加载、桥接配置、启动命令与视频说明。
+- **源码**：`src/question3_project/q3.py`
+- **输入**：`inputs/q3_demo_input.jsonl`（三个玩具测例）
+- **输出**：`answers/q3_demo_output.jsonl`
+- **依赖**：Isaac Sim 4.5 + ROS 2 Bridge
+
+### 6.1 场景与桥接
+
+1. 启动 Isaac Sim，打开官方场景 `scene/abr_scene.usd`；
+2. `Window → Extensions` 启用 `isaacsim.ros2.bridge`；
+3. 点击 **Play**，确认 `/joint_states` 有数据。
+
+终端里确认（域 ID 与 Isaac Sim 一致，示例用 8）：
+
+```bash
+export ROS_DOMAIN_ID=8
+source /opt/ros/humble/setup.bash
+ros2 topic list | grep -E "joint|actuator"
+ros2 topic hz /joint_states
+```
+
+### 6.2 运行
+
+```bash
+# 只规划、不动机器人
+python3 src/question3_project/q3.py --dry-run
+
+# 全部三个测例
+python3 src/question3_project/q3.py
+
+# 只跑一个
+python3 src/question3_project/q3.py --only touch_toy_1
+```
+
+每个测例的流程：回初始位 → 位置 IK → 轨迹发布 → 闭环伺服 → 读实际关节角 → 写答案。
+
+### 6.3 输出
+
+`answers/q3_demo_output.jsonl`，每行包含：
+
+```json
+{"id": "...", "final_joint_state": {...},
+ "objects_link_in_base_footprint": {...},
+ "scene_object_in_objects_link": {...}}
+```
+
+其中 `final_joint_state` 取的是触碰完成时 `/joint_states` 的**实际值**，不是指令值。
 
 ## 七、材料说明
 
@@ -217,11 +258,11 @@ python3 src/question2_project/check_q2.py
 3. 题一：按第 4.1 节启动 RViz 与驱动脚本，检查 `answers/q1_demo_output.jsonl`。
 4. 题一回归（可选）：`python3 sim_all.py`。
 5. 题二自检（可选）：`python3 src/question2_project/check_q2.py`。
-6. 题三：按第 6 节（待补）启动 Isaac Sim 后运行。
+6. 题三：按第 6 节启动 Isaac Sim 与 Bridge 后运行。
 
 ## 九、已知限制
 
-- 题三尚未实现，`answers/q3_demo_output.jsonl` 待补。
+- 题三依赖 Isaac Sim 场景与 ROS 2 Bridge，未在无仿真环境下验证。
 - 题一 RViz 演示依赖官方 `bajie_robot` 包；本仓库已附带修正后的 launch 与 rviz 配置。
 - 题二的 `model/bajie_robot.urdf` 由官方 xacro 展开得到，未改动任何 `origin`；生成命令见 `docs/Q2运行说明.md`。
 - 题一视频、题三视频待录制并放入 `video/`。
