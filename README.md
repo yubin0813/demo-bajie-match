@@ -11,6 +11,7 @@
 | 作品版本 | `<本次提交的 commit id>` |
 | 作品仓库 | `https://atomgit.com/gcw_txvRMZg5/demo-bin-hao` |
 | 实现状态 | 题一 ✅ 已完成；题二 ✅ 已完成；题三 ✅ 已完成（答案已生成） |
+| 运行环境 | ROS 2 Humble，`ROS_DOMAIN_ID=8` |
 
 ## 二、目录结构
 
@@ -41,6 +42,7 @@
 - 官方机器人模型：`bajie_robot`（URDF 仓库：<https://atomgit.com/ecovacs-bajie/ecovacs-bajie-urdf>）
   - 题一 RViz 需要安装该包；题二使用的是展开后的 `model/bajie_robot.urdf`，无需安装。
 - 题三：Isaac Sim 4.5 + ROS 2 Bridge（`/joint_states`、`/actuator/motor/joint/ctrl`）
+- **ROS 域 ID：本作品全部在 `ROS_DOMAIN_ID=8` 下验证**。题一、题三与 Isaac Sim 必须在同一个域；如果 8 与你现有环境冲突，改成其他值后**所有终端和 Isaac Sim 一起改**，不影响计算结果。
 
 安装 `bajie_robot`（题一 RViz 用）：
 
