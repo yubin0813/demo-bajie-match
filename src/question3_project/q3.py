@@ -3,10 +3,10 @@
 整体流程：
     读 q3*.jsonl（玩具世界位姿）
       -> 换算到基座系（toy_in_base）
-      -> 位置 IK 求 6 个臂关节（solve_ik）
+      -> 解析雅可比 IK 求 升降 + 6 个臂关节（solve_ik）
       -> 50 Hz 五次/梯形插值发布目标角（move_to）
-      -> 读实际 /joint_states 做闭环修正（servo_to）
-      -> 用实际关节角做 FK，写 answers/q3_demo_output.jsonl
+      -> 逐步下探，读到接触（力矩/下沉停滞）就停
+      -> 用接触瞬间的实际关节角做 FK，写 answers/q3_demo_output.jsonl
 
 用法：
     python3 src/question3_project/q3.py --dry-run          # 只规划，不动机器人
@@ -60,12 +60,49 @@ HZ = 50.0
 
 # 数值参数（集中在此，避免散落在函数里）
 STATE_TIMEOUT = 10.0      # 等 /joint_states 的默认超时（秒）
-IK_EPS = 1e-5             # 数值雅可比差分步长（弧度）
 IK_DAMPING = 1e-4         # 阻尼最小二乘的 λ²
 IK_MAX_STEP = 0.2         # 单次迭代最大关节增量（弧度）
 IK_TRAVEL_WEIGHT = 0.01   # 多解时对关节行程的惩罚权重
 IK_LIFT_WEIGHT = 2.0      # 升降 1 米折算成多少弧度的行程
-FINGER_LENGTH = 0.1       # 指尖到手指关节的估算长度（米）
+# 夹爪接近方向：objects_link 的 +X（object_joint 转了 -90°），要求竖直朝下
+TOOL_DOWN = [0.0, 0.0, -1.0]
+IK_ROT_WEIGHT = 0.10      # 1 弧度姿态误差折算成多少米，和位置误差同量纲
+IK_ROT_TOL = 0.002        # 姿态收敛阈值（旋转向量长度，即弧度），约 0.11°
+IK_YAW_WEIGHT = 0.20      # joint1 偏离目标方位角的惩罚（米/弧度）
+# 离地/桌面间隙：连杆原点、夹爪指根和指尖都要高于这个高度
+GROUND_MARGIN = 0.02      # 米
+GROUND_WEIGHT = 10.0      # 低于间隙时，每米折成多少米代价（强惩罚）
+GROUND_LINKS = ['arm1_link', 'arm2_link', 'arm3_link', 'arm4_link',
+                'arm5_link', 'arm6_link', 'gripper_link', 'objects_link']
+GROUND_FINGERS = ['gripper_left_link', 'gripper_right_link']
+
+# URDF 里 origin.rpy 与关节轴不随关节角变化，缓存成常量，
+# 避免每次 FK 都重算 3 个旋转矩阵（解析雅可比每次迭代都要一次 FK）。
+_CONST_CACHE = {}
+_CHAIN_CACHE = {}
+
+
+def _joint_consts(joints):
+    """{关节名: (安装旋转, 类型, origin.xyz, 轴)}，按 joints 对象缓存。"""
+    entry = _CONST_CACHE.get(id(joints))
+    if entry is not None and entry[0] is joints:
+        return entry[1]
+    consts = {name: (q2.rpy_to_R(*joint['rpy']), joint['type'],
+                     joint['xyz'], joint['axis'])
+              for name, joint in joints.items()}
+    _CONST_CACHE[id(joints)] = (joints, consts)
+    return consts
+
+
+def _link_chain(joints, leaf):
+    """base_footprint -> leaf 的关节链，按 (joints, leaf) 缓存。"""
+    key = (id(joints), leaf)
+    entry = _CHAIN_CACHE.get(key)
+    if entry is not None and entry[0] is joints:
+        return entry[1]
+    chain = q2.build_chain(joints, leaf=leaf)
+    _CHAIN_CACHE[key] = (joints, chain)
+    return chain
 
 
 def _tee_stderr(path):
@@ -217,22 +254,182 @@ def arm_fk(joints, chain, full_state, arm_q):
     return list(t), R
 
 
-def numeric_jacobian(joints, chain, full_state, q, active=None):
-    """3xN 数值雅可比：d(TCP)/dq，active 指定参与优化的关节。"""
-    active = active or IK_JOINTS
-    # 当前 TCP 位置作为基准
-    p0, _ = arm_fk(joints, chain, full_state, q)
-    jac = [[0.0] * len(active) for _ in range(3)]
-    eps = IK_EPS
+def cross(a, b):
+    """三维向量叉积。"""
+    return [a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]]
 
-    # 第 k 列 = TCP 对第 k 个关节的偏导
+
+def dot(a, b):
+    return sum(a[i] * b[i] for i in range(3))
+
+
+def tool_axis(R):
+    """夹爪接近方向：objects_link 的 +X 轴。
+
+    object_joint 的 rpy="0 -1.57 0" 把 objects_link 转了 -90°，
+    它的 +X 才对应 gripper_link 的 +Z（法兰指向指尖的方向）；
+    +Z 只是手指开合的侧向轴，不是接近方向。
+    """
+    return q2.mat_vec(R, [1.0, 0.0, 0.0])
+
+
+def desired_R(target):
+    """期望的工具姿态：x（接近方向）竖直朝下，z 指向目标方位。
+
+    只约束“接近方向朝下”时 yaw 是自由的，joint6 绕工具轴的转动对残差
+    没有贡献，雅可比那一列恒为 0，于是 joint6 永远不会动。把 z 也约束
+    到径向，joint6 才真正参与：手指开合方向始终朝向玩具外侧。
+    """
+    a = math.atan2(target[1], target[0])
+    radial = [math.cos(a), math.sin(a), 0.0]
+    # 列向量：x=接近方向（朝下），z=径向，y=切向（手指开合方向）
+    x = TOOL_DOWN
+    z = radial
+    y = cross(z, x)
+    return [[x[0], y[0], z[0]],
+            [x[1], y[1], z[1]],
+            [x[2], y[2], z[2]]]
+
+
+def R_to_rotvec(R):
+    """旋转矩阵 -> 旋转向量（轴 × 角）。"""
+    tr = R[0][0] + R[1][1] + R[2][2]
+    c = max(-1.0, min(1.0, (tr - 1.0) / 2.0))
+    theta = math.acos(c)
+    if theta < 1e-9:
+        return [0.0, 0.0, 0.0]
+    s = math.sin(theta)
+    if abs(s) < 1e-6:
+        # 接近 180°：sin 接近 0，通用公式除以 2s 会失稳。
+        # 用 R = 2 k k^T - I 恢复轴：k_i = sqrt((R_ii+1)/2)，
+        # k_i k_j = (R_ij+R_ji)/4。取对角元最大的一项定符号，其余由它反推。
+        xx = max(0.0, (R[0][0] + 1.0) / 2.0)
+        yy = max(0.0, (R[1][1] + 1.0) / 2.0)
+        zz = max(0.0, (R[2][2] + 1.0) / 2.0)
+        if xx >= yy and xx >= zz:
+            k = math.sqrt(xx)
+            axis = [k, (R[0][1] + R[1][0]) / (4.0 * k),
+                    (R[0][2] + R[2][0]) / (4.0 * k)]
+        elif yy >= zz:
+            k = math.sqrt(yy)
+            axis = [(R[0][1] + R[1][0]) / (4.0 * k), k,
+                    (R[1][2] + R[2][1]) / (4.0 * k)]
+        else:
+            k = math.sqrt(zz)
+            axis = [(R[0][2] + R[2][0]) / (4.0 * k),
+                    (R[1][2] + R[2][1]) / (4.0 * k), k]
+        n = math.sqrt(sum(v * v for v in axis))
+        if n < 1e-9:
+            return [0.0, 0.0, 0.0]
+        return [v / n * theta for v in axis]
+    axis = [(R[2][1] - R[1][2]) / (2.0 * s),
+            (R[0][2] - R[2][0]) / (2.0 * s),
+            (R[1][0] - R[0][1]) / (2.0 * s)]
+    return [v * theta for v in axis]
+
+
+def rot_residual(R, target):
+    """完整姿态误差（3 维）：当前工具系 -> 期望工具系的旋转向量。"""
+    R_des = desired_R(target)
+    R_des_inv = q2.invert(R_des, [0.0, 0.0, 0.0])[0]
+    R_err = q2.mat_mul(R_des_inv, R)
+    e = R_to_rotvec(R_err)
+    return [-v for v in e], tool_axis(R)
+
+
+def tilt_deg(R):
+    """当前接近方向与竖直向下的夹角（度）。"""
+    z = tool_axis(R)
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot(z, TOOL_DOWN)))))
+
+
+def right_jac_inv(phi):
+    """SO(3) 右雅可比的逆 J_r^-1(phi)，用于 d(log R)/dq。
+
+    旋转残差是对数映射，误差大时 d(rotvec)/dq 并不等于角速度本身，
+    还要乘 J_r^-1；少了它，大角度下迭代方向会偏（实测可差 0.4）。
+    """
+    theta = math.sqrt(sum(v * v for v in phi))
+    I = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+    if theta < 1e-8:
+        # 小角度：J_r^-1 ≈ I + 0.5 [phi]×
+        K = [[0.0, -phi[2], phi[1]],
+             [phi[2], 0.0, -phi[0]],
+             [-phi[1], phi[0], 0.0]]
+        return [[I[i][j] + 0.5 * K[i][j] for j in range(3)]
+                for i in range(3)]
+
+    K = [[0.0, -phi[2], phi[1]],
+         [phi[2], 0.0, -phi[0]],
+         [-phi[1], phi[0], 0.0]]
+    K2 = q2.mat_mul(K, K)
+    c = (1.0 - theta * math.sin(theta)
+         / (2.0 * (1.0 - math.cos(theta)))) / (theta * theta)
+    return [[I[i][j] + 0.5 * K[i][j] + c * K2[i][j] for j in range(3)]
+            for i in range(3)]
+
+
+def fk_frames(joints, chain, joint_state):
+    """一次 FK，同时记录每个关节在基座系的原点/轴，供解析雅可比用。"""
+    consts = _joint_consts(joints)
+    R = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    t = [0.0, 0.0, 0.0]
+    frames = {}
+
+    for name in chain:
+        R_fixed, jtype, xyz, axis_local = consts[name]
+        delta = q2.mat_vec(R, xyz)
+        t = [t[i] + delta[i] for i in range(3)]
+        R = q2.mat_mul(R, R_fixed)
+
+        axis = q2.mat_vec(R, axis_local)
+        value = joint_state.get(name, 0.0)
+        if jtype == 'prismatic':
+            t = [t[i] + axis[i] * value for i in range(3)]
+        elif jtype in ('revolute', 'continuous'):
+            R = q2.mat_mul(R, q2.axis_angle_R(axis_local, value))
+        frames[name] = (list(t), axis, jtype)   # 原点在关节运动之前
+
+    return R, t, frames
+
+
+def analytic_jacobian(joints, chain, full_state, q, target, active=None):
+    """6xN 解析雅可比：前 3 行 dTCP/dq，后 3 行 d(姿态误差)/dq。
+
+    每次迭代只做 1 次 FK（数值差分要做 1+N 次）；旋转行用
+        d(e_rot)/dq = -J_r^-1(delta) · R^T · J_w
+    其中 delta = rotvec(R_des^T R)，e_rot = -delta。
+    """
+    active = active or IK_JOINTS
+    st = dict(full_state)
+    st.update(q)
+    R, p, frames = fk_frames(joints, chain, st)
+
+    e_rot, _ = rot_residual(R, target)
+    delta = [-v for v in e_rot]
+    Jr_inv = right_jac_inv(delta)
+    R_T = [[R[j][i] for j in range(3)] for i in range(3)]
+
+    jac = [[0.0] * len(active) for _ in range(6)]
     for k, name in enumerate(active):
-        bumped = dict(q)
-        bumped[name] += eps
-        p1, _ = arm_fk(joints, chain, full_state, bumped)
+        p_joint, axis, jtype = frames[name]
+        if jtype == 'prismatic':
+            v = axis
+            w = [0.0, 0.0, 0.0]
+        else:
+            v = cross(axis, [p[i] - p_joint[i] for i in range(3)])
+            w = axis
+        # 旋转误差在期望工具系里，先转到当前工具系再乘 J_r^-1
+        w_tool = [sum(R_T[i][j] * w[j] for j in range(3)) for i in range(3)]
+        rot = [-sum(Jr_inv[i][j] * w_tool[j] for j in range(3))
+               for i in range(3)]
         for i in range(3):
-            jac[i][k] = (p1[i] - p0[i]) / eps
-    return jac, p0
+            jac[i][k] = v[i]
+            jac[3 + i][k] = rot[i]
+
+    return jac, p, R
 
 
 def solve_linear(A, b):
@@ -260,14 +457,13 @@ def solve_linear(A, b):
 
 def dls_step(jac, err):
     """阻尼最小二乘一步：dq = J^T (J J^T + λ²I)^-1 e，返回增量。"""
-    # 阻尼项：J 接近奇异时抑制 dq 爆炸
     lam = IK_DAMPING
+    n = len(err)
     A = [[sum(jac[i][k] * jac[j][k] for k in range(len(jac[0])))
-          + (lam if i == j else 0.0) for j in range(3)] for i in range(3)]
+          + (lam if i == j else 0.0) for j in range(n)] for i in range(n)]
 
-    # 先解 (J J^T + λI) y = e，再 dq = J^T y
     y = solve_linear(A, err)
-    dq = [sum(jac[i][k] * y[i] for i in range(3)) for k in range(len(jac[0]))]
+    dq = [sum(jac[i][k] * y[i] for i in range(n)) for k in range(len(jac[0]))]
 
     # 单步限幅，避免一次转动过大
     step = max(abs(v) for v in dq)
@@ -276,8 +472,13 @@ def dls_step(jac, err):
     return dq
 
 
-def make_seeds(init_q):
-    """初始解 + 升降/俯仰/joint1/joint2 偏置，避免陷入局部极小。"""
+def make_seeds(init_q, azimuth=0.0):
+    """多起点：初始解 + 升降偏置 + joint1 对准方位角 + joint2 偏置。
+
+    joint1 就是绕竖直轴的“伸手”角，最优解一定在方位角附近；只把起点放在
+    方位角 ±0.5 rad 内，比原来固定撒 ±2.5 rad 少一半分支，也不会选到
+    joint1 绕到背后的镜像解（那类解的 yaw 惩罚很大，本来也不会被选中）。
+    """
     seeds = [dict(init_q)]
 
     # 升降：多给几个高度，让 IK 自己决定要不要用
@@ -286,21 +487,43 @@ def make_seeds(init_q):
         seed[LIFT_JOINT] = lift
         seeds.append(seed)
 
-    # joint1 是“绕臂轴转”，多给几个相差较大的起点，覆盖不同解分支
-    for j1 in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5):
+    # joint1 对准目标方位；±0.5 rad 覆盖相邻局部极小
+    for d1 in (0.0, -0.5, 0.5):
         seed = dict(init_q)
-        seed['joint1'] = j1
+        seed['joint1'] = azimuth + d1
         seeds.append(seed)
-    for j2 in (0.0, 0.8, 1.6):
+
+    # joint2 偏置：输入初始位是折叠的，换两个“展开”起点更容易收敛
+    for j2 in (0.0, 0.8):
         seed = dict(init_q)
         seed['joint2'] = j2
         seeds.append(seed)
     return seeds
 
 
-def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250,
+def lowest_link_z(joints, full_state, q):
+    """所有关键连杆/指尖采样点的最低高度（米）。"""
+    st = dict(full_state)
+    st.update(q)
+    zs = []
+    for link in GROUND_LINKS:
+        _, t = q2.fk(joints, _link_chain(joints, link), st)
+        zs.append(t[2])
+    # 指尖：手指连杆沿自身 x 方向伸出约 6~8 cm，两个采样点都查
+    for link in GROUND_FINGERS:
+        R, t = q2.fk(joints, _link_chain(joints, link), st)
+        for dx in (0.06, 0.08):
+            p = [t[i] + q2.mat_vec(R, [dx, 0.0, 0.0])[i] for i in range(3)]
+            zs.append(p[2])
+    return min(zs)
+
+
+def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=150,
              fixed=None):
-    """位置 IK，多起点，返回 (q, 位置误差)；fixed 中的关节保持不动。"""
+    """6 维 IK（位置 + 完整姿态：z 朝下、x 指向目标方位），多起点。
+
+    返回 (q, 位置误差, 倾斜角)；fixed 中的关节保持不动。
+    """
     fixed = fixed or {}
     active = [name for name in IK_JOINTS if name not in fixed]
     best = None
@@ -308,28 +531,46 @@ def solve_ik(joints, chain, full_state, target, limits, init_q, seeds, iters=250
         q = {name: seed[name] for name in IK_JOINTS}
         q.update(fixed)
 
-        # 从该起点迭代：算误差 -> 求 dq -> 限位更新
         for _ in range(iters):
-            jac, p = numeric_jacobian(joints, chain, full_state, q, active)
-            err = [target[i] - p[i] for i in range(3)]
-            if norm(err) < 1e-4:
+            jac, p, R = analytic_jacobian(joints, chain, full_state, q, target,
+                                          active)
+            err_pos = [target[i] - p[i] for i in range(3)]
+            e_rot, _ = rot_residual(R, target)
+            rot_err = norm(e_rot)
+            if norm(err_pos) < 1e-4 and rot_err < IK_ROT_TOL:
                 break
 
+            # 位置误差（米）+ 姿态误差（弧度折算成米），一起进 DLS。
+            # 注意：姿态雅可比是 d(e_rot)/dq，Gauss-Newton 要取负号，
+            # 否则会朝“反方向”转，越转越歪。
+            err = err_pos + [-IK_ROT_WEIGHT * v for v in e_rot]
             dq = dls_step(jac, err)
             for k, name in enumerate(active):
                 lo, hi = limits.get(name, (-math.pi, math.pi))
                 q[name] = min(max(q[name] + dq[k], lo), hi)
 
-        # 该起点的最终误差；再加一点“关节行程”权重，避免舍近求远
-        p, _ = arm_fk(joints, chain, full_state, q)
+        p, R = arm_fk(joints, chain, full_state, q)
         err = norm([target[i] - p[i] for i in range(3)])
+        e_rot, _ = rot_residual(R, target)
+        rot_err = norm(e_rot)
+        tilt = tilt_deg(R)
         travel = sum(abs(q[n] - init_q[n]) for n in ARM_JOINTS)
         travel += IK_LIFT_WEIGHT * abs(q[LIFT_JOINT] - init_q[LIFT_JOINT])
-        cost = err + IK_TRAVEL_WEIGHT * travel
+        # joint1 应朝目标方位角“伸手”。否则会出现 j1≈±π 的镜像解：
+        # TCP 和姿态都对，但整条臂从背后绕过去，容易扫到机身。
+        yaw_ref = math.atan2(target[1], target[0])
+        yaw_err = (q['joint1'] - yaw_ref + math.pi) % (2.0 * math.pi) - math.pi
+        # 离地/桌面间隙：低过 margin 的解按缺口线性重罚，避免腕部或指尖蹭地
+        clear = lowest_link_z(joints, full_state, q)
+        ground_pen = GROUND_WEIGHT * max(0.0, GROUND_MARGIN - clear)
+        # 姿态不达标的解直接重罚，宁可多走一点也要竖直
+        cost = (err + IK_ROT_WEIGHT * rot_err
+                + IK_TRAVEL_WEIGHT * travel + IK_YAW_WEIGHT * abs(yaw_err)
+                + ground_pen)
         if best is None or cost < best[0]:
-            best = (cost, q, err)
+            best = (cost, q, err, tilt)
 
-    return best[1], best[2]
+    return best[1], best[2], best[3]
 
 
 class Q3(Node):
@@ -339,12 +580,16 @@ class Q3(Node):
         self.subscription_ = self.create_subscription(
             JointState, STATE_TOPIC, self.on_state, 10)
         self.state = None
+        self.effort = {}
 
     def on_state(self, msg):
         # JointState 是“名字列表 + 位置列表”，转成 {关节名: 角度} 方便按名取
         self.state = {}
-        for name, pos in zip(msg.name, msg.position):
+        self.effort = {}
+        for i, (name, pos) in enumerate(zip(msg.name, msg.position)):
             self.state[name] = float(pos)
+            if i < len(msg.effort):
+                self.effort[name] = float(msg.effort[i])
 
     def wait_state(self, timeout):
         # 等第一帧 /joint_states；spin_once 才会触发 on_state
@@ -402,45 +647,117 @@ def with_fingers(joint_q, fingers):
     return target
 
 
-def servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed=None):
-    """闭环修正：读实际关节角，算 TCP 误差，积分修正目标。"""
-    # 仿照“积分控制”：每轮把 dq 累加到 q_ref，直到实际 TCP 足够接近目标
+def descend_to_contact(node, target, joints, chain, limits, fingers,
+                       q_start, args, fixed=None, movable_toy=False):
+    """从目标上方慢慢下探，检测到接触就停，再回退一点。
+
+    不做固定抬高：目标就是输入给的玩具中心，但每步只下
+    4 mm，读实际 /joint_states，发现 TCP 不再下降（被玩具顶住）或指力矩
+    超阈值就立即停，然后回退 3 cm。返回（是否接触，接触瞬间的完整关节状态）。
+    """
     fixed = fixed or {}
-    active = [name for name in IK_JOINTS if name not in fixed]
-    q_start = dict(q_ref)
-    prev_dist = None
+    # 先从高空转运，避免从折叠位直接伸向玩具时把玩具扫走
+    az = math.atan2(target[1], target[0])
+    transit = [args.transit_radius * math.cos(az),
+               args.transit_radius * math.sin(az),
+               args.transit_height]
+    q_transit, err, _ = solve_ik(joints, chain, dict(node.state), transit,
+                                 limits, q_start, make_seeds(q_start, az),
+                                 fixed=fixed, iters=150)
+    if err > 0.01:
+        LOGGER.warn(f'[WARN] 转运点 IK 误差 {err * 1000:.0f} mm')
+    LOGGER.info(f'  [TRANSIT] 先到半径 {args.transit_radius:.2f} m、'
+                f'高 {args.transit_height:.2f} m 的转运点 ...')
+    node.move_to(with_fingers(q_transit, fingers), args.move_sec, args.profile)
+    node.wait_until(with_fingers(q_transit, fingers), timeout=args.settle_sec)
 
-    for it in range(args.servo_iters):
-        actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
-        actual_q = {n: actual[n] for n in IK_JOINTS}
+    pre_target = [target[0], target[1], target[2] + args.pregrasp_height]
+    q_pre, err, _ = solve_ik(joints, chain, dict(node.state), pre_target,
+                             limits, q_transit, make_seeds(q_transit, az),
+                             fixed=fixed, iters=150)
+    if err > 0.005:
+        LOGGER.warn(f'[WARN] 预置点 IK 误差 {err * 1000:.0f} mm，仍尝试下降')
+    LOGGER.info(f'  [DESCEND] 再移到目标正上方 {args.pregrasp_height:.2f} m ...')
+    node.move_to(with_fingers(q_pre, fingers), args.move_sec, args.profile)
+    node.wait_until(with_fingers(q_pre, fingers), timeout=args.settle_sec)
 
-        # 用实际关节角算当前 TCP，误差才是“真实误差”
-        jac, p = numeric_jacobian(joints, chain, actual, actual_q, active)
-        err = [target[i] - p[i] for i in range(3)]
-        dist = norm(err)
-        LOGGER.info(f'  servo {it}: TCP 误差 = {dist * 1000:.1f} mm')
-        if dist < args.tol:
+    q_cur = q_pre
+    last_z = None
+    stall = 0
+    contact = False
+    contact_state = None
+    for step in range(1, args.descend_steps + 1):
+        z = max(target[2], pre_target[2] - step * args.descend_step)
+        q_step, err, _ = solve_ik(joints, chain, dict(node.state),
+                                  [target[0], target[1], z], limits,
+                                  q_cur, [q_cur], fixed=fixed, iters=80)
+        if err > 0.01:
+            LOGGER.warn(f'[WARN] 下探第 {step} 步 IK 不可达（{err * 1000:.0f} mm），停止')
             break
 
-        # 误差反而变大：说明这一步迈过头/被卡住，减小增益，避免积分饱和
-        gain = args.servo_gain
-        if prev_dist is not None and dist > prev_dist * 1.2:
-            gain *= 0.3
-        prev_dist = dist
+        node.move_to(with_fingers(q_step, fingers), args.descend_sec, 'quintic')
+        node.spin_once(0.25)   # 给控制器一点时间，等实际位置跟上
 
-        dq = dls_step(jac, err)
-        for k, name in enumerate(active):
-            lo, hi = limits.get(name, (-math.pi, math.pi))
-            # 相对初始解的偏移限幅：允许补偿静差，但不允许一路累加到失控
-            lo = max(lo, q_start[name] - args.servo_max_offset)
-            hi = min(hi, q_start[name] + args.servo_max_offset)
-            q_ref[name] = min(max(q_ref[name] + gain * dq[k], lo), hi)
+        actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+        _, t_act = q2.fk(joints, chain, actual)
+        tip_z = lowest_link_z(joints, actual, {})
+        eff = max((abs(node.effort.get(n, 0.0)) for n in FINGER_JOINTS), default=0.0)
+        dz = None if last_z is None else last_z - t_act[2]
+        LOGGER.info(f'  [DESCEND] step {step:02d}: z={t_act[2]:.4f} m, '
+                    f'最低点={tip_z:.4f} m, '
+                    f'dz={0.0 if dz is None else dz * 1000:.2f} mm, '
+                    f'指力矩={eff:.3f} N·m')
 
-        node.move_to(with_fingers(q_ref, fingers), args.servo_sec, args.profile)
+        # 只有实际已经跟到指令附近，才算“被顶住”；仍在追赶时 dz 小是正常的
+        near_cmd = abs(t_act[2] - z) < 0.01
+        if near_cmd and dz is not None and dz < args.contact_z_tol:
+            stall += 1
+        else:
+            stall = 0
 
-        deadline = time.time() + 0.2
-        while time.time() < deadline:
-            node.spin_once(0.05)
+        # 到达中心仍没有停滞/力矩：
+        # 恐龙是硬玩具，碰到后会滑移/翻倒；软玩具会被压扁。两者的 z 都可能
+        # 一直下降，但到中心说明已经接触并把它推走/压到，按接触处理。
+        # 刚性魔方如果一路无阻力到中心，更可能是被扫走了，不能算接触。
+        if t_act[2] <= target[2] + 0.0005:
+            contact_state = actual
+            if movable_toy:
+                contact = True
+                LOGGER.info('[CONTACT] 已到玩具中心（玩具被推动/压缩，'
+                            '按接触处理），停止下探')
+            else:
+                contact = False
+                LOGGER.warn('[WARN] 已下探到玩具中心仍未检测到接触，'
+                            '可能玩具已被扫走或目标位姿不对')
+            break
+
+        # 接触判据：连续两步几乎不下沉 / 指力矩超阈值
+        if stall >= 2 or eff > args.contact_effort:
+            contact = True
+            contact_state = actual
+            reason = '下沉停滞' if stall >= 2 else '指力矩'
+            LOGGER.info(f'  [CONTACT] 第 {step} 步判定接触（{reason}），停止下探')
+            break
+
+        last_z = t_act[2]
+        q_cur = q_step
+
+    if contact_state is None:
+        contact_state = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+
+    # 接触后回退，避免一直压着玩具；答案仍用接触瞬间的状态
+    if contact and args.retract_height > 0.0:
+        _, t_now = q2.fk(joints, chain, contact_state)
+        back_z = max(target[2], t_now[2]) + args.retract_height
+        q_back, err, _ = solve_ik(joints, chain, dict(node.state),
+                                  [target[0], target[1], back_z], limits,
+                                  q_cur, [q_cur], fixed=fixed, iters=80)
+        if err < 0.02:
+            LOGGER.info(f'  [RETRACT] 回退 {args.retract_height:.2f} m ...')
+            node.move_to(with_fingers(q_back, fingers), 2.0, 'quintic')
+            node.wait_until(with_fingers(q_back, fingers), timeout=args.settle_sec)
+
+    return contact, contact_state
 
 
 def run_case(node, case, joints, chain, limits, args):
@@ -461,23 +778,24 @@ def run_case(node, case, joints, chain, limits, args):
     node.move_to(init_target, args.reset_sec, args.profile)
     node.wait_until(init_target, timeout=args.settle_sec)
 
-    # 3) 目标点 = 玩具中心在底盘系下的位置 + 抬高量；允许按测例覆盖
+    # 3) 目标点 = 输入给的玩具中心，不加任何抬高量
     override = case_override(case, args.case_params)
-    z_offset = override.get('z_offset', args.z_offset)
     lift = override.get('lift', args.lift)
 
     _, toy_base = toy_in_base(case)
-    target = [toy_base[0], toy_base[1], toy_base[2] + z_offset]
-    LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]')
+    target = [toy_base[0], toy_base[1], toy_base[2]]
+    LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
+                f'{target[2]:.4f}]（玩具中心）')
 
-    # 4) 位置 IK（只用 6 个臂关节）
+    # 4) 7 维 IK（升降 + 6 臂，位置 + 姿态）
     fixed = {n: init_state[n] for n in args.fixed_joints if n in IK_JOINTS}
     if lift is not None:
         fixed[LIFT_JOINT] = lift
     init_q = {n: init_state[n] for n in IK_JOINTS}
-    q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                           init_q, make_seeds(init_q), fixed=fixed)
-    LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
+    az = math.atan2(target[1], target[0])
+    q_goal, err, tilt = solve_ik(joints, chain, init_state, target, limits,
+                                 init_q, make_seeds(init_q, az), fixed=fixed)
+    LOGGER.info(f'  IK err = {err * 1000:.2f} mm, tilt = {tilt:.2f}°, q = ' +
           ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
 
     # 5) 需要抬升降时，先把升降单独走到位，再动机械臂
@@ -491,39 +809,20 @@ def run_case(node, case, joints, chain, limits, args):
             node.move_to(with_fingers(lift_only, fingers), args.lift_sec, args.profile)
             node.wait_until(with_fingers(lift_only, fingers), timeout=args.settle_sec)
 
-    # 6) 发布机械臂轨迹，走到 IK 解
-    node.move_to(with_fingers(q_goal, fingers), args.move_sec, args.profile)
-    node.wait_until(with_fingers(q_goal, fingers), timeout=args.settle_sec)
-
-    # 6) 闭环修正前先检查轨迹是否真的走到了；没到就跳过，避免硬推
-    actual_move = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
-    _, t_move = q2.fk(joints, chain, actual_move)
-    move_err = norm([target[i] - t_move[i] for i in range(3)])
-
-    if move_err > args.move_tol:
-        LOGGER.warn(f'[WARN] 轨迹未到位（离目标 {move_err * 1000:.0f} mm），'
-                    f'跳过伺服修正以免推挤机器人')
-    else:
-        q_ref = dict(q_goal)
-        servo_to(node, target, joints, chain, limits, fingers, q_ref, args, fixed)
-
-    # 6.5) 第三个玩具（soft_toy）：确认到位后合上夹爪
-    close_match = (case.get('name') == args.close_on or case_id == args.close_on)
-    if args.close_third and close_match:
-        LOGGER.info(f'  [GRIP] 已到达目标，夹爪留 {args.finger_gap * 1000:.1f} mm 间距 ...')
-        # 指尖间距 ≈ 2 * L * sin(q)，L 取 0.1 m；反解出需要的关节角
-        close_angle = math.asin(min(1.0, args.finger_gap / (2.0 * FINGER_LENGTH)))
-        closed = {n: close_angle for n in FINGER_JOINTS}
-        node.move_to(with_fingers(q_ref, closed), args.close_sec, args.profile)
-        fingers = closed
+    # 6) 从上方慢慢下探，接触即停（不再直接走到中心硬压）
+    movable_toy = case.get('name') in ('dinosaur', 'soft_toy')
+    contact, contact_state = descend_to_contact(
+        node, target, joints, chain, limits, fingers, q_goal, args, fixed,
+        movable_toy=movable_toy)
+    LOGGER.info(f'  [TOUCH] 接触判定：{"是" if contact else "否（已到预设下探上限）"}')
 
     # 7) 保持 1.5 秒，让机械臂稳定
     hold_until = time.time() + args.hold_sec
     while time.time() < hold_until:
         node.spin_once(0.05)
 
-    # 8) 答案必须用“实际”关节角，而不是发出去的指令
-    actual = {n: node.state.get(n, 0.0) for n in ALL_JOINTS}
+    # 8) 答案必须用“实际”关节角；用接触瞬间的快照，回退不影响答案
+    actual = contact_state
 
     # 9) objects_link 在基座系的位姿；再求玩具在 objects_link 中的位姿
     R_link, t_link = q2.fk(joints, chain, actual)
@@ -543,8 +842,8 @@ def run_case(node, case, joints, chain, limits, args):
     dist = norm([t_link[i] - t_toy_base[i] for i in range(3)])
     dist_target = norm([t_link[i] - target[i] for i in range(3)])
     LOGGER.info(f'  TCP 与玩具距离 = {dist * 1000:.1f} mm')
-    if dist_target > 2.0 * args.tol:
-        LOGGER.warn(f'[WARN] TCP 未收敛，离目标 {dist_target * 1000:.1f} mm')
+    if not contact and dist_target > 2.0 * args.tol:
+        LOGGER.warn(f'[WARN] 未检测到接触，且离玩具中心 {dist_target * 1000:.1f} mm')
     return answer
 
 
@@ -553,11 +852,10 @@ def main():
     parser.add_argument('--input-dir', default=DEFAULT_INPUT_DIR)
     parser.add_argument('--output-dir', default=DEFAULT_OUTPUT_DIR)
     parser.add_argument('--only', default=None)
-    parser.add_argument('--z-offset', type=float, default=0.03)
-    parser.add_argument('--lift', type=float, default=0.10,
-                        help='固定升降高度（米）；默认 0.10')
-    parser.add_argument('--fixed-joints', default='joint6',
-                        help='固定不参与 IK 的关节，逗号分隔；默认 joint6')
+    parser.add_argument('--lift', type=float, default=None,
+                        help='固定升降高度（米）；默认 None，升降参与 IK 自行求解')
+    parser.add_argument('--fixed-joints', default='',
+                        help='固定不参与 IK 的关节，逗号分隔；默认空，全部参与')
     parser.add_argument('--lift-first', dest='lift_first', action='store_true',
                         default=True, help='先抬升降，再动机械臂（默认开）')
     parser.add_argument('--no-lift-first', dest='lift_first', action='store_false')
@@ -565,7 +863,7 @@ def main():
                         help='单独抬升降的时长（秒）')
     parser.add_argument('--case-params', default=None,
                         help='按测例覆盖参数（JSON 字符串或文件），'
-                             '如 {"touch_toy_1": {"lift": 0.1, "z_offset": 0.03}}')
+                             '如 {"touch_toy_1": {"lift": 0.1}}')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--reset-sec', type=float, default=4.0)
     parser.add_argument('--move-sec', type=float, default=6.0)
@@ -573,27 +871,30 @@ def main():
     parser.add_argument('--settle-sec', type=float, default=4.0)
     parser.add_argument('--profile', default='trapezoid',
                         choices=['linear', 'quintic', 'trapezoid'])
-    parser.add_argument('--servo-iters', type=int, default=6)
-    parser.add_argument('--servo-sec', type=float, default=1.0)
-    parser.add_argument('--servo-gain', type=float, default=0.5)
-    parser.add_argument('--servo-max-offset', type=float, default=0.35,
-                        help='q_ref 相对 IK 解的最大偏移（弧度），防止积分饱和')
+    parser.add_argument('--transit-radius', type=float, default=0.40,
+                        help='高空转运点的水平半径（米）')
+    parser.add_argument('--transit-height', type=float, default=0.30,
+                        help='高空转运点的高度（米）')
+    parser.add_argument('--pregrasp-height', type=float, default=0.10,
+                        help='下探起点在玩具中心上方的距离（米）')
+    parser.add_argument('--descend-step', type=float, default=0.004,
+                        help='每次下探步长（米）')
+    parser.add_argument('--descend-steps', type=int, default=40,
+                        help='最多下探步数')
+    parser.add_argument('--descend-sec', type=float, default=0.35,
+                        help='每步下探时长（秒）')
+    parser.add_argument('--contact-z-tol', type=float, default=0.0008,
+                        help='连续两步实际 z 下降小于此值即判接触（米）')
+    parser.add_argument('--contact-effort', type=float, default=0.15,
+                        help='指关节力矩接触阈值（N·m）')
+    parser.add_argument('--retract-height', type=float, default=0.03,
+                        help='接触后回退高度（米）')
     parser.add_argument('--tol', type=float, default=0.005)
-    parser.add_argument('--move-tol', type=float, default=0.10,
-                        help='轨迹走完后允许的 TCP 误差；超过则跳过伺服')
 
     parser.add_argument('--log-file', default=os.path.join(BASE_DIR, 'assets', 'q3_run.log'),
                         help='运行日志路径；传空字符串则不写文件')
     parser.add_argument('--state-timeout', type=float, default=STATE_TIMEOUT,
                         help='等 /joint_states 的超时（秒）')
-    parser.add_argument('--close-on', default='soft_toy',
-                        help='哪个玩具到位后闭合夹爪（按 name 或 id 匹配）')
-    parser.add_argument('--close-third', dest='close_third', action='store_true',
-                        default=True, help='第三个玩具到位后闭合夹爪（默认开）')
-    parser.add_argument('--no-close-third', dest='close_third', action='store_false')
-    parser.add_argument('--close-sec', type=float, default=1.0)
-    parser.add_argument('--finger-gap', type=float, default=0.002,
-                        help='第三个玩具闭合后保留的指尖间距（米）')
 
     args = parser.parse_args()
     args.case_params = load_case_params(args.case_params)
@@ -615,16 +916,16 @@ def main():
     if args.dry_run:
         for case in cases:
             override = case_override(case, args.case_params)
-            z_offset = override.get('z_offset', args.z_offset)
             lift = override.get('lift', args.lift)
 
             _, t_toy_base = toy_in_base(case)
-            target = [t_toy_base[0], t_toy_base[1], t_toy_base[2] + z_offset]
+            target = [t_toy_base[0], t_toy_base[1], t_toy_base[2]]
             LOGGER.info(f'[CASE] {case["id"]} ({case.get("name", "")})')
             LOGGER.info(f'  toy(base)    = [{t_toy_base[0]:.4f}, {t_toy_base[1]:.4f}, '
                   f'{t_toy_base[2]:.4f}]')
             LOGGER.info(f'  target(base) = [{target[0]:.4f}, {target[1]:.4f}, '
-                  f'{target[2]:.4f}]  (z_offset={z_offset:+.3f}, lift={lift})')
+                  f'{target[2]:.4f}]  (玩具中心, '
+                  f'lift={"free" if lift is None else f"{lift:.2f}"})')
 
             init_state = {n: float(case['joint_state'].get(n, 0.0))
                           for n in ALL_JOINTS}
@@ -632,9 +933,10 @@ def main():
             if lift is not None:
                 fixed[LIFT_JOINT] = lift
             init_q = {n: init_state[n] for n in IK_JOINTS}
-            q_goal, err = solve_ik(joints, chain, init_state, target, limits,
-                                   init_q, make_seeds(init_q), fixed=fixed)
-            LOGGER.info(f'  IK err = {err * 1000:.2f} mm, q = ' +
+            az = math.atan2(target[1], target[0])
+            q_goal, err, tilt = solve_ik(joints, chain, init_state, target, limits,
+                                         init_q, make_seeds(init_q, az), fixed=fixed)
+            LOGGER.info(f'  IK err = {err * 1000:.2f} mm, tilt = {tilt:.2f}°, q = ' +
                   ', '.join(f'{n}={q_goal[n]:.2f}' for n in IK_JOINTS))
         return 0
 
